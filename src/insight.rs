@@ -257,6 +257,103 @@ pub async fn repair(
     Ok(out)
 }
 
+/// Distinct source or destination addresses in one interface's flow cache at
+/// which the per-address aggregates are expected to grow fast.
+pub const DEFAULT_MAX_CACHE_ADDRESSES: u64 = 5_000;
+
+/// No endpoint lists `/var/netflow/*.sqlite` sizes; this check uses the signals
+/// that are exposed instead.
+pub const DB_SIZES_UNSUPPORTED: &str =
+    "per-database sizes under /var/netflow are not exposed by the REST API";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CacheNode {
+    pub interface: String,
+    pub src_addresses: u64,
+    pub dst_addresses: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct BloatCheck {
+    /// The filesystem holding `/var/netflow`.
+    pub netflow_fs: Option<crate::host::Mount>,
+    pub fs_level: crate::host::Level,
+    pub cache: Vec<CacheNode>,
+    /// Interfaces whose flow cache exceeds the address threshold.
+    pub high_cardinality: Vec<String>,
+    pub at_risk: bool,
+    pub sizes: String,
+    pub remedy: Option<String>,
+}
+
+pub(crate) fn bloat_of(
+    mounts: &[crate::host::Mount],
+    stats: &Value,
+    max_addresses: u64,
+    warn: u8,
+    crit: u8,
+) -> BloatCheck {
+    use crate::wireguard::as_u64;
+    let netflow_fs = crate::host::mount_for(mounts, "/var/netflow").cloned();
+    let fs_level = netflow_fs
+        .as_ref()
+        .map(|m| crate::host::level(m.used_pct, warn, crit))
+        .unwrap_or(crate::host::Level::Ok);
+    let mut cache: Vec<CacheNode> = stats
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(node, v)| CacheNode {
+                    interface: v
+                        .get("if")
+                        .and_then(Value::as_str)
+                        .unwrap_or(node)
+                        .to_string(),
+                    src_addresses: v.get("SrcIPaddresses").and_then(as_u64).unwrap_or(0),
+                    dst_addresses: v.get("DstIPaddresses").and_then(as_u64).unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    cache.sort_by(|a, b| a.interface.cmp(&b.interface));
+    let high_cardinality: Vec<String> = cache
+        .iter()
+        .filter(|c| c.src_addresses.max(c.dst_addresses) >= max_addresses)
+        .map(|c| c.interface.clone())
+        .collect();
+    let at_risk = fs_level != crate::host::Level::Ok || !high_cardinality.is_empty();
+    let remedy = at_risk.then(|| {
+        "narrow NetFlow capture (exclude the high-volume interface/path), cap retention, \
+         or disable Insight if unused"
+            .to_string()
+    });
+    BloatCheck {
+        netflow_fs,
+        fs_level,
+        cache,
+        high_cardinality,
+        at_risk,
+        sizes: DB_SIZES_UNSUPPORTED.to_string(),
+        remedy,
+    }
+}
+
+/// `insight.db_bloat`: filesystem headroom under `/var/netflow`
+/// (`diagnostics/system/systemDisk`) and flow-cache address cardinality
+/// (`diagnostics/netflow/cacheStats`), the precursor of oversized 5-minute
+/// databases. Read-only.
+pub async fn bloat(
+    client: &reqwest::Client,
+    cfg: &Config,
+    max_addresses: u64,
+    warn: u8,
+    crit: u8,
+) -> Result<BloatCheck, OpnsenseError> {
+    let mounts = crate::host::mounts(client, cfg).await?;
+    let stats: Value = get_json(client, &cfg.api_url("diagnostics/netflow/cacheStats")).await?;
+    Ok(bloat_of(&mounts, &stats, max_addresses, warn, crit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +568,53 @@ mod tests {
         assert!(r.executed);
         assert!(r.error.as_deref().unwrap().contains("restart"), "{r:?}");
         assert_eq!(r.running_after, Some(false));
+    }
+
+    const CACHE: &str = r#"{
+        "netflow_igb0":{"if":"igb0","Pkts":100,"SrcIPaddresses":12000,"DstIPaddresses":40},
+        "netflow_igb1":{"if":"igb1","Pkts":9,"SrcIPaddresses":"30","DstIPaddresses":"25"}}"#;
+
+    fn bloat_run(disk: &str, cache: &str) -> BloatCheck {
+        let routes: Vec<Route> = vec![
+            ("GET", "/api/diagnostics/system/systemDisk", 200, disk),
+            ("GET", "/api/diagnostics/netflow/cacheStats", 200, cache),
+        ];
+        run(&routes, |c, cfg| async move {
+            bloat(&c, &cfg, DEFAULT_MAX_CACHE_ADDRESSES, 80, 95).await
+        })
+        .0
+        .unwrap()
+    }
+
+    const ROOT_40: &str =
+        r#"{"devices":[{"device":"r","type":"ufs","mountpoint":"/","used_pct":40}]}"#;
+
+    #[test]
+    fn high_cardinality_interface_is_a_bloat_risk() {
+        let b = bloat_run(ROOT_40, CACHE);
+        assert!(b.at_risk);
+        assert_eq!(b.high_cardinality, ["igb0"]);
+        assert_eq!(b.cache[1].src_addresses, 30, "string counters parse");
+        assert_eq!(b.netflow_fs.unwrap().mountpoint, "/");
+        assert!(b.sizes.contains("not exposed"));
+    }
+
+    #[test]
+    fn a_full_netflow_filesystem_is_a_bloat_risk() {
+        let disk = r#"{"devices":[{"device":"r","type":"ufs","mountpoint":"/","used_pct":40},
+            {"device":"v","type":"zfs","mountpoint":"/var","used_pct":91}]}"#;
+        let b = bloat_run(disk, "{}");
+        assert_eq!(b.fs_level, crate::host::Level::Warn);
+        assert!(b.at_risk && b.cache.is_empty());
+    }
+
+    #[test]
+    fn quiet_box_is_not_at_risk() {
+        let b = bloat_run(
+            ROOT_40,
+            r#"{"netflow_igb1":{"if":"igb1","SrcIPaddresses":3,"DstIPaddresses":4}}"#,
+        );
+        assert!(!b.at_risk && b.remedy.is_none());
     }
 
     #[test]

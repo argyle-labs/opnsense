@@ -23,6 +23,7 @@ pub(crate) struct Inputs {
     /// `None` when the box has no PIA WireGuard instance.
     pub pia: Option<PiaStatus>,
     pub varlog: Check<VarLogCheck>,
+    pub bloat: Check<crate::insight::BloatCheck>,
 }
 
 pub(crate) fn summarize(i: &Inputs) -> Rollup {
@@ -38,6 +39,20 @@ pub(crate) fn summarize(i: &Inputs) -> Rollup {
             value.remedy.as_deref().unwrap_or("")
         )),
         Check::Error { message } => unverified.push(format!("host /var/log: {message}")),
+        Check::Ok { .. } => {}
+    }
+    match &i.bloat {
+        Check::Ok { value } if value.at_risk => findings.push(format!(
+            "insight database growth risk (fs {:?}, high-cardinality: {}); {}",
+            value.fs_level,
+            if value.high_cardinality.is_empty() {
+                "none".to_string()
+            } else {
+                value.high_cardinality.join(", ")
+            },
+            value.remedy.as_deref().unwrap_or("")
+        )),
+        Check::Error { message } => unverified.push(format!("insight database growth: {message}")),
         Check::Ok { .. } => {}
     }
     match insight {
@@ -120,10 +135,20 @@ pub async fn rollup(client: &reqwest::Client, cfg: &Config, log: &LogSource) -> 
     let varlog = varlog(client, cfg, DEFAULT_WARN_PCT, DEFAULT_CRIT_PCT)
         .await
         .into();
+    let bloat = crate::insight::bloat(
+        client,
+        cfg,
+        crate::insight::DEFAULT_MAX_CACHE_ADDRESSES,
+        DEFAULT_WARN_PCT,
+        DEFAULT_CRIT_PCT,
+    )
+    .await
+    .into();
     summarize(&Inputs {
         insight,
         pia,
         varlog,
+        bloat,
     })
 }
 
@@ -144,7 +169,18 @@ mod tests {
             ("POST", "/api/diagnostics/log/core/system", 200, NO_LOG),
             ("GET", "/api/wireguard/service/show", 200, show),
             ("GET", "/api/diagnostics/system/systemDisk", 200, OK_DISK),
+            ("GET", "/api/diagnostics/netflow/cacheStats", 200, "{}"),
         ]
+    }
+
+    #[test]
+    fn insight_growth_risk_is_a_finding() {
+        let mut routes = base(NO_WG, RUNNING);
+        let hot = r#"{"n":{"if":"igb0","SrcIPaddresses":9000,"DstIPaddresses":1}}"#;
+        routes.insert(0, ("GET", "/api/diagnostics/netflow/cacheStats", 200, hot));
+        let r = go(&routes);
+        assert!(!r.healthy);
+        assert!(r.findings[0].contains("high-cardinality: igb0"), "{r:?}");
     }
 
     const OK_DISK: &str =

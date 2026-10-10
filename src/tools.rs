@@ -27,6 +27,7 @@
 //!   - `opnsense.pia.optimize`                  switch to a faster provisioned PIA peer (dry run default)
 //!   - `opnsense.host.varlog`                   /var/log (RAM disk) headroom
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
+//!   - `opnsense.insight.bloat`                 NetFlow database growth risk (fs headroom, cache cardinality)
 //!   - `opnsense.insight.repair`                flush the NetFlow databases + restart (dry run default)
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
@@ -884,4 +885,43 @@ async fn opnsense_host_varlog(
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
     Ok(crate::host::varlog(&client, &cfg, args.warn_pct, args.crit_pct).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.insight.bloat
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct InsightBloatArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Distinct addresses in one interface's flow cache that count as high.
+    #[arg(long, default_value_t = crate::insight::DEFAULT_MAX_CACHE_ADDRESSES)]
+    #[serde(default = "default_max_cache_addresses")]
+    pub max_addresses: u64,
+}
+
+fn default_max_cache_addresses() -> u64 {
+    crate::insight::DEFAULT_MAX_CACHE_ADDRESSES
+}
+
+/// NetFlow database growth risk: headroom of the filesystem holding
+/// `/var/netflow` and flow-cache address cardinality per interface.
+/// Per-database sizes are not exposed by the API. Read-only.
+#[orca_tool(domain = "opnsense", verb = "insight.bloat", role = "any")]
+async fn opnsense_insight_bloat(
+    args: InsightBloatArgs,
+    _ctx: &ToolCtx,
+) -> Result<crate::insight::BloatCheck> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::insight::bloat(
+        &client,
+        &cfg,
+        args.max_addresses,
+        crate::host::DEFAULT_WARN_PCT,
+        crate::host::DEFAULT_CRIT_PCT,
+    )
+    .await?)
 }
