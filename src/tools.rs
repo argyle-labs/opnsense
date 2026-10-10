@@ -20,6 +20,7 @@
 //!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
 //!   - `opnsense.pia.port.acquire`              get the PIA forwarded port + publish it (dry run default)
+//!   - `opnsense.pia.rules.ensure`              create the kill-switch pair + inbound rdr (dry run default)
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
@@ -1211,6 +1212,83 @@ async fn opnsense_pia_port_acquire(
         ..Default::default()
     };
     Ok(crate::pia_pf::acquire(&client, &cfg, &public, &pf, &creds, &sel, args.execute).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.rules.ensure
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RulesEnsureArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// PIA gateway name. Omit to pick the single enabled gateway named `*pia*`.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// Source alias/network of the policy-routed hosts (e.g. `vpn_hosts`).
+    #[arg(long)]
+    pub source: String,
+    /// Interface those hosts sit on (e.g. `lan`).
+    #[arg(long)]
+    pub interface: String,
+    /// Create the pass-via-PIA rule when no MVC one exists (it may be a
+    /// legacy rule the API cannot see).
+    #[arg(long)]
+    #[serde(default)]
+    pub create_pass: bool,
+    /// Position of a created pass rule; the block goes right after it.
+    #[arg(long)]
+    #[serde(default)]
+    pub sequence: Option<u32>,
+    /// WireGuard interface identifier for the inbound forward (e.g. `opt4`).
+    /// Omit to skip the forward.
+    #[arg(long)]
+    #[serde(default)]
+    pub wg_interface: Option<String>,
+    /// Port alias carrying the PIA forwarded port.
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    pub port_alias: String,
+    /// Host the forwarded port goes to.
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    pub target: String,
+    /// Listen port on that host.
+    #[arg(long, default_value_t = 0)]
+    #[serde(default)]
+    pub local_port: u16,
+    /// Create the rules. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// [MUTATES STATE with --execute] Ensure the PIA kill switch (pass via the PIA
+/// gateway, quick block right below) and the inbound forward of the PIA port
+/// exist as MVC rules; added rules are verified and deleted again if they do
+/// not check out. Dry run by default.
+#[orca_tool(domain = "opnsense", verb = "pia.rules.ensure", data_mutation = true)]
+async fn opnsense_pia_rules_ensure(
+    args: RulesEnsureArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::rules::RulesPlan> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let spec = crate::rules::RulesSpec {
+        gateway: args.gateway,
+        source: args.source,
+        interface: args.interface,
+        create_pass: args.create_pass,
+        sequence: args.sequence,
+        wg_interface: args.wg_interface,
+        port_alias: args.port_alias,
+        target: args.target,
+        local_port: args.local_port,
+    };
+    Ok(crate::rules::ensure(&client, &cfg, &spec, args.execute).await?)
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ pub mod pia_servers;
 pub mod plan;
 pub mod probe;
 pub mod rank;
+pub mod rules;
 #[cfg(test)]
 mod testkit;
 pub mod tools;
