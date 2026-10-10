@@ -15,6 +15,8 @@ pub struct Rollup {
     pub healthy: bool,
     pub findings: Vec<String>,
     pub unverified: Vec<String>,
+    /// Hygiene issues that do not affect traffic.
+    pub advisories: Vec<String>,
 }
 
 /// Every check result the roll-up summarises.
@@ -30,6 +32,7 @@ pub(crate) fn summarize(i: &Inputs) -> Rollup {
     let (insight, pia) = (&i.insight, i.pia.as_ref());
     let mut findings = Vec::new();
     let mut unverified = Vec::new();
+    let mut advisories = Vec::new();
     match &i.varlog {
         Check::Ok { value } if value.level != Level::Ok => findings.push(format!(
             "host /var/log {}% full ({:?}){}; {}",
@@ -101,6 +104,11 @@ pub(crate) fn summarize(i: &Inputs) -> Rollup {
             Check::Error { message } => findings.push(format!("pia inbound NAT: {message}")),
             Check::Ok { .. } => {}
         }
+        advisories.extend(
+            p.monitor_antipatterns
+                .iter()
+                .map(|m| format!("pia gateway {} {}", m.gateway, m.problem)),
+        );
         if !p.stale_gateways.is_empty() {
             findings.push(format!(
                 "pia: stale gateways enabled but down: {}",
@@ -112,6 +120,7 @@ pub(crate) fn summarize(i: &Inputs) -> Rollup {
         healthy: findings.is_empty(),
         findings,
         unverified,
+        advisories,
     }
 }
 
@@ -242,6 +251,7 @@ mod tests {
         routes.push(("GET", "/api/firewall/alias/searchItem", 200, search));
         let r = go(&routes);
         assert!(r.healthy, "{r:?}");
+        assert!(r.advisories[0].contains("monitors the PIA VIP"), "{r:?}");
     }
 
     #[test]

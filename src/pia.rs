@@ -68,7 +68,7 @@ pub(crate) fn is_ok_status(v: &Value) -> bool {
     field_str(v, "status") == "ok" || field_str(v, "result") == "ok"
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GatewayInfo {
     pub uuid: String,
     pub name: String,
@@ -77,6 +77,10 @@ pub struct GatewayInfo {
     pub address: String,
     pub disabled: bool,
     pub status: String,
+    /// dpinger monitoring is off for this gateway.
+    pub monitor_disable: bool,
+    /// Explicit monitor IP; empty means dpinger pings `address`.
+    pub monitor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -125,6 +129,8 @@ pub struct PiaStatus {
     pub inbound_forwards: Check<Vec<InboundForward>>,
     /// Enabled PIA gateways, other than the one checked, whose status is down.
     pub stale_gateways: Vec<String>,
+    /// PIA gateways whose dpinger monitoring cannot reflect tunnel health.
+    pub monitor_antipatterns: Vec<MonitorIssue>,
     pub skip_rules_when_gateway_down: String,
     /// True when the tunnel is healthy, the port alias reads, the kill switch is
     /// not missing and some inbound forward targets the forwarded port. An
@@ -160,6 +166,8 @@ pub async fn pia_gateways(
             address: field_str(r, "gateway"),
             disabled: r.get("disabled").is_some_and(truthy),
             status: field_str(r, "status"),
+            monitor_disable: r.get("monitor_disable").is_some_and(truthy),
+            monitor: field_str(r, "monitor"),
         })
         .collect())
 }
@@ -330,6 +338,10 @@ pub async fn status(client: &reqwest::Client, cfg: &Config, sel: &PiaSelectors) 
         .as_ref()
         .map(|gws| stale_gateways_of(gws, checked.as_deref()))
         .unwrap_or_default();
+    let monitor_antipatterns = gateways_res
+        .as_ref()
+        .map(|gws| monitor_antipatterns_of(gws))
+        .unwrap_or_default();
     let gateways: Check<Vec<GatewayInfo>> = gateways_res.into();
     let inbound_forwards: Check<Vec<InboundForward>> =
         inbound_forwards(client, cfg, forwarded_port.ok())
@@ -355,10 +367,64 @@ pub async fn status(client: &reqwest::Client, cfg: &Config, sel: &PiaSelectors) 
             .collect(),
         kill_switch,
         inbound_forwards,
+        monitor_antipatterns,
         stale_gateways,
         skip_rules_when_gateway_down: SKIP_RULES_UNSUPPORTED.to_string(),
         healthy,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MonitorIssue {
+    pub gateway: String,
+    /// The address dpinger pings.
+    pub target: String,
+    pub problem: String,
+}
+
+/// Public addresses route out the WAN, not through the tunnel.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg & 0xfe00) == 0xfc00
+                || (seg & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// `vpn.monitor.antipattern`: enabled PIA gateways with dpinger on, pinging
+/// either the PIA VIP (ICMP-blocked, so falsely down) or a public address
+/// (exits the WAN, so falsely healthy). Handshake age is the tunnel signal.
+pub(crate) fn monitor_antipatterns_of(gws: &[GatewayInfo]) -> Vec<MonitorIssue> {
+    gws.iter()
+        .filter(|g| !g.disabled && !g.monitor_disable)
+        .filter_map(|g| {
+            let target = if g.monitor.is_empty() { g.address.clone() } else { g.monitor.clone() };
+            let problem = if g.monitor.is_empty() || g.monitor == g.address {
+                "monitors the PIA VIP, which drops ICMP: the gateway reads down while the tunnel works"
+            } else if target.parse().is_ok_and(is_public) {
+                "monitors a public address, which routes out the WAN: the gateway reads up while the tunnel is dead"
+            } else {
+                return None;
+            };
+            Some(MonitorIssue {
+                gateway: g.name.clone(),
+                target,
+                problem: format!("{problem}; disable monitoring and rely on handshake age"),
+            })
+        })
+        .collect()
 }
 
 /// Enabled PIA gateways other than `checked` whose monitor status reads down.
@@ -848,6 +914,7 @@ pub(crate) mod tests {
             address: String::new(),
             disabled,
             status: status.into(),
+            ..Default::default()
         };
         let gws = [
             g("GW_PIA_LIVE", false, "Offline"),
@@ -862,6 +929,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn monitor_antipatterns_flag_vip_and_public_targets() {
+        let g = |name: &str, monitor: &str, monitor_disable: bool| GatewayInfo {
+            name: name.into(),
+            address: "10.20.128.1".into(),
+            monitor: monitor.into(),
+            monitor_disable,
+            ..Default::default()
+        };
+        let gws = [
+            g("GW_PIA_VIP", "", false),
+            g("GW_PIA_SAME", "10.20.128.1", false),
+            g("GW_PIA_PUBLIC", "9.9.9.9", false),
+            g("GW_PIA_CGNAT", "100.64.0.1", false),
+            g("GW_PIA_OFF", "9.9.9.9", true),
+        ];
+        let issues = monitor_antipatterns_of(&gws);
+        let names: Vec<&str> = issues.iter().map(|i| i.gateway.as_str()).collect();
+        assert_eq!(names, ["GW_PIA_VIP", "GW_PIA_SAME", "GW_PIA_PUBLIC"]);
+        assert_eq!(issues[0].target, "10.20.128.1");
+        assert!(issues[2].problem.contains("routes out the WAN"));
+    }
+
+    #[test]
+    fn status_reports_monitor_antipatterns_without_failing_health() {
+        let (s, _) = run_status(&status_routes(RULES));
+        assert!(s.healthy);
+        assert_eq!(
+            s.monitor_antipatterns.len(),
+            1,
+            "fixture gateway monitors its VIP"
+        );
+    }
+
+    #[test]
     fn ambiguous_gateway_needs_a_selector() {
         let gws = vec![
             GatewayInfo {
@@ -871,6 +972,7 @@ pub(crate) mod tests {
                 address: String::new(),
                 disabled: false,
                 status: String::new(),
+                ..Default::default()
             },
             GatewayInfo {
                 uuid: "b".into(),
@@ -879,6 +981,7 @@ pub(crate) mod tests {
                 address: String::new(),
                 disabled: false,
                 status: String::new(),
+                ..Default::default()
             },
         ];
         let err = choose_gateway(&gws, None).unwrap_err();
