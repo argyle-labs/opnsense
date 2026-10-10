@@ -138,16 +138,19 @@ impl ServiceBackend for OpnsenseBackend {
             let r = health::rollup(&client, &cfg, &log).await;
             Ok(ServiceStatus {
                 healthy: r.healthy,
-                detail: match (r.healthy, r.unverified.is_empty()) {
-                    (true, true) => "ok".to_string(),
-                    (true, false) => format!("ok; unverified: {}", r.unverified.join("; ")),
-                    (false, _) => r
-                        .findings
-                        .iter()
-                        .chain(&r.unverified)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; "),
+                detail: {
+                    let mut parts = if r.healthy {
+                        vec!["ok".to_string()]
+                    } else {
+                        r.findings.clone()
+                    };
+                    if !r.unverified.is_empty() {
+                        parts.push(format!("unverified: {}", r.unverified.join("; ")));
+                    }
+                    if !r.advisories.is_empty() {
+                        parts.push(format!("advisory: {}", r.advisories.join("; ")));
+                    }
+                    parts.join("; ")
                 },
                 ..Default::default()
             })
