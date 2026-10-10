@@ -622,6 +622,9 @@ pub struct GatewaySync {
     pub dry_run: bool,
     pub executed: bool,
     pub steps: Vec<String>,
+    /// pf states killed for `--flush-host` after the change.
+    #[serde(default)]
+    pub states_flushed: Vec<crate::states::FlushResult>,
 }
 
 pub(crate) fn is_uuid(s: &str) -> bool {
@@ -796,6 +799,7 @@ pub async fn sync_gateway(
                 ),
             ]
         },
+        states_flushed: Vec::new(),
     };
     if !execute || in_sync {
         return Ok(plan);

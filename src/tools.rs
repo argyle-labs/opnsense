@@ -22,6 +22,7 @@
 //!   - `opnsense.pia.port.acquire`              get the PIA forwarded port + publish it (dry run default)
 //!   - `opnsense.pia.rules.ensure`              create the kill-switch pair + inbound rdr (dry run default)
 //!   - `opnsense.pia.gateways.converge`         disable stale PIA gateways, health-gated (dry run default)
+//!   - `opnsense.pia.states.flush`               kill pf states for routed hosts (dry run default)
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
@@ -726,6 +727,9 @@ pub struct GatewaySyncArgs {
     #[arg(long, default_value_t = 30)]
     #[serde(default = "default_settle_secs")]
     pub settle_secs: u64,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub flush: FlushArgs,
     /// Apply the change. Without it the verb only reports the plan.
     #[arg(long)]
     #[serde(default)]
@@ -755,7 +759,8 @@ async fn opnsense_pia_gateway_sync(
         gateway: args.gateway,
         stale_after_secs: args.tunnel.stale_after_secs,
     };
-    Ok(crate::pia::sync_gateway(
+    let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    let mut plan = crate::pia::sync_gateway(
         &client,
         &cfg,
         &sel,
@@ -763,7 +768,14 @@ async fn opnsense_pia_gateway_sync(
         std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,
     )
-    .await?)
+    .await?;
+    if !plan.in_sync {
+        plan.steps.extend(crate::states::steps(&hosts));
+        if plan.executed {
+            plan.states_flushed = crate::states::flush(&client, &cfg, &hosts).await;
+        }
+    }
+    Ok(plan)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -784,6 +796,9 @@ pub struct FailoverArgs {
     #[arg(long, default_value_t = 30)]
     #[serde(default = "default_settle_secs")]
     pub settle_secs: u64,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub flush: FlushArgs,
     /// Apply the switch. Without it the verb only reports the plan.
     #[arg(long)]
     #[serde(default)]
@@ -801,7 +816,8 @@ async fn opnsense_pia_failover(
     require_admin(ctx)?;
     let cfg = resolve_config(&args.tunnel.name).await?;
     let client = cfg.build_client()?;
-    Ok(crate::failover::failover(
+    let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    let mut plan = crate::failover::failover(
         &client,
         &cfg,
         args.tunnel.instance.as_deref(),
@@ -810,7 +826,14 @@ async fn opnsense_pia_failover(
         std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,
     )
-    .await?)
+    .await?;
+    if plan.switch_to.is_some() {
+        plan.steps.extend(crate::states::steps(&hosts));
+        if plan.executed {
+            plan.states_flushed = crate::states::flush(&client, &cfg, &hosts).await;
+        }
+    }
+    Ok(plan)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -919,6 +942,9 @@ pub struct OptimizeArgs {
     #[arg(long, default_value_t = 30)]
     #[serde(default = "default_settle_secs")]
     pub settle_secs: u64,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub flush: FlushArgs,
     /// Apply the switch. Without it the verb only reports the plan.
     #[arg(long)]
     #[serde(default)]
@@ -955,7 +981,8 @@ async fn opnsense_pia_optimize(
         interval_secs: args.interval_secs,
         ..Default::default()
     };
-    Ok(crate::optimize::optimize(
+    let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    let mut plan = crate::optimize::optimize(
         &client,
         &cfg,
         args.instance.as_deref(),
@@ -964,7 +991,15 @@ async fn opnsense_pia_optimize(
         std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,
     )
-    .await?)
+    .await?;
+    // A revert is a route change too, so states are flushed either way.
+    if plan.switch_to.is_some() {
+        plan.steps.extend(crate::states::steps(&hosts));
+        if plan.executed {
+            plan.states_flushed = crate::states::flush(&client, &cfg, &hosts).await;
+        }
+    }
+    Ok(plan)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1349,6 +1384,67 @@ async fn opnsense_pia_gateways_converge(
         args.execute,
     )
     .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.states.flush
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct FlushArgs {
+    /// Host routed through the tunnel whose pf states are killed after a
+    /// gateway or peer change (repeatable, IP addresses).
+    #[arg(long = "flush-host")]
+    #[serde(default)]
+    pub flush_hosts: Vec<String>,
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct StatesFlushArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub flush: FlushArgs,
+    /// Kill the states. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatesFlushPlan {
+    pub steps: Vec<String>,
+    pub dry_run: bool,
+    pub results: Vec<crate::states::FlushResult>,
+}
+
+/// [MUTATES STATE with --execute] Kill pf states involving each
+/// `--flush-host` (`pfctl -k`), so routed hosts pick up the current gateway.
+/// pia.gateway.sync, pia.failover and pia.optimize do this themselves after a
+/// change when given `--flush-host`. Dry run by default.
+#[orca_tool(domain = "opnsense", verb = "pia.states.flush", data_mutation = true)]
+async fn opnsense_pia_states_flush(
+    args: StatesFlushArgs,
+    ctx: &ToolCtx,
+) -> Result<StatesFlushPlan> {
+    require_admin(ctx)?;
+    let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    if hosts.is_empty() {
+        return Err(anyhow!("at least one --flush-host is required"));
+    }
+    let mut plan = StatesFlushPlan {
+        steps: crate::states::steps(&hosts),
+        dry_run: !args.execute,
+        results: Vec::new(),
+    };
+    if args.execute {
+        let cfg = resolve_config(&args.name).await?;
+        let client = cfg.build_client()?;
+        plan.results = crate::states::flush(&client, &cfg, &hosts).await;
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]
