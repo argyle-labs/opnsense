@@ -17,6 +17,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod authz;
+pub mod failover;
 pub mod insight;
 pub mod pia;
 pub mod plan;

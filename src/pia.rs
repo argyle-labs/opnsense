@@ -63,6 +63,11 @@ pub(crate) fn field_str(row: &Value, path: &str) -> String {
     }
 }
 
+/// Apply endpoints acknowledge with `status: ok` or `result: ok`.
+pub(crate) fn is_ok_status(v: &Value) -> bool {
+    field_str(v, "status") == "ok" || field_str(v, "result") == "ok"
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GatewayInfo {
     pub uuid: String,

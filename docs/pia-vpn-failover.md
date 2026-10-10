@@ -8,9 +8,13 @@ script plus ad-hoc `pia-watchdog`/`pia-refresh` shell scripts. The plugin
 should replace all of it with typed `configure`/`status` logic driven by the
 OPNsense API.
 
-> **Status:** design/roadmap. The plugin is backend-only today and ships
-> `configure`/`status`; the failover, port-forward wiring, and self-healing
-> described below are the intended target, not current behavior.
+> **Status:** implemented over the OPNsense REST API as `opnsense.pia.*`:
+> `tunnel.status` and `status` (read-only), plus `port.sync`, `gateway.sync`
+> and `failover` (dry run unless `--execute`). Calls that need PIA's own API
+> (token, `addKey`, `getSignature`/`bindPort`) are not reachable through
+> OPNsense; their results are inputs (`--port`, `--address`) and failover
+> switches between peers already registered with PIA. `skiprulewhengwdown`
+> has no endpoint and is reported for manual verification.
 
 ## Goal
 
