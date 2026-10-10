@@ -19,6 +19,7 @@
 pub mod authz;
 pub mod failover;
 pub mod insight;
+pub mod optimize;
 pub mod pia;
 pub mod pia_servers;
 pub mod probe;
