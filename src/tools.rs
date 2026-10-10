@@ -943,6 +943,11 @@ pub struct OptimizeArgs {
     #[arg(long, default_value_t = 60)]
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
+    /// Minimum seconds between switches on this instance; the last switch
+    /// is recorded on the orca host.
+    #[arg(long, default_value_t = DEFAULT_MIN_DWELL_SECS)]
+    #[serde(default = "default_min_dwell_secs")]
+    pub min_dwell_secs: u64,
     /// Allowed country codes (repeatable, e.g. CA, MX). Candidate peers whose
     /// server is elsewhere, or missing from PIA's list, are left out.
     #[arg(long = "country")]
@@ -960,6 +965,12 @@ pub struct OptimizeArgs {
     #[arg(long)]
     #[serde(default)]
     pub execute: bool,
+}
+
+const DEFAULT_MIN_DWELL_SECS: u64 = 1800;
+
+fn default_min_dwell_secs() -> u64 {
+    DEFAULT_MIN_DWELL_SECS
 }
 
 fn default_ratio() -> f64 {
@@ -993,6 +1004,13 @@ async fn opnsense_pia_optimize(
         ..Default::default()
     };
     let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    let dwell_path = crate::dwell::state_path();
+    let now = crate::dwell::now_secs();
+    let last_age = |inst: &str| {
+        dwell_path
+            .as_deref()
+            .and_then(|p| crate::dwell::age_secs(p, &args.name, inst, now))
+    };
     let policy = crate::pia_servers::CountryPolicy::new(&args.countries)?;
     let allowed = if policy.is_open() {
         None
@@ -1009,6 +1027,8 @@ async fn opnsense_pia_optimize(
             instance: args.instance.as_deref(),
             peers: &args.peers,
             allowed_ips: allowed.as_deref(),
+            since_last_switch: Some(&last_age),
+            min_dwell_secs: args.min_dwell_secs,
         },
         &th,
         std::time::Duration::from_secs(args.settle_secs.min(600)),
@@ -1021,6 +1041,14 @@ async fn opnsense_pia_optimize(
         if plan.executed {
             plan.states_flushed = crate::states::flush(&client, &cfg, &hosts).await;
         }
+    }
+    if plan.executed
+        && let Some(p) = &dwell_path
+        && let Err(e) =
+            crate::dwell::record(p, &args.name, &plan.instance, crate::dwell::now_secs())
+    {
+        plan.reason
+            .push_str(&format!("; switch time not recorded: {e}"));
     }
     Ok(plan)
 }

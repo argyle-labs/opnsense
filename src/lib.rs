@@ -18,6 +18,7 @@
 
 pub mod authz;
 pub mod converge;
+pub mod dwell;
 pub mod failover;
 pub mod health;
 pub mod host;
