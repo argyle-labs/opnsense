@@ -41,6 +41,9 @@ pub struct OptimizePlan {
     /// The switch was undone because the tunnel was stale after `settle`.
     pub reverted: bool,
     pub steps: Vec<String>,
+    /// pf states killed for `--flush-host` after the change.
+    #[serde(default)]
+    pub states_flushed: Vec<crate::states::FlushResult>,
 }
 
 fn server_ip(p: &Peer) -> Result<String, OpnsenseError> {
@@ -111,6 +114,7 @@ pub async fn optimize(
         executed: false,
         reverted: false,
         steps: Vec::new(),
+        states_flushed: Vec::new(),
     };
     let mut target: Option<Peer> = None;
     for round in 0..th.consecutive {

@@ -35,6 +35,9 @@ pub struct FailoverPlan {
     /// Tunnel health read after the switch settled; `None` when not switched.
     pub healthy_after: Option<bool>,
     pub steps: Vec<String>,
+    /// pf states killed for `--flush-host` after the change.
+    #[serde(default)]
+    pub states_flushed: Vec<crate::states::FlushResult>,
 }
 
 /// Every WireGuard client (peer) row.
@@ -249,6 +252,7 @@ pub async fn failover(
         executed: false,
         healthy_after: None,
         steps: Vec::new(),
+        states_flushed: Vec::new(),
     };
     if plan.tunnel.healthy {
         plan.reason = "tunnel healthy; no failover".to_string();
