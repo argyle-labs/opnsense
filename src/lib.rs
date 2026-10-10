@@ -21,6 +21,7 @@ pub mod failover;
 pub mod insight;
 pub mod pia;
 pub mod pia_servers;
+pub mod probe;
 #[cfg(test)]
 mod testkit;
 pub mod tools;
