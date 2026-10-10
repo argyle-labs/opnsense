@@ -20,6 +20,7 @@ pub mod authz;
 pub mod failover;
 pub mod insight;
 pub mod pia;
+pub mod pia_servers;
 pub mod plan;
 #[cfg(test)]
 mod testkit;
@@ -344,7 +345,7 @@ impl Config {
     }
 }
 
-fn transport(e: impl std::fmt::Display) -> OpnsenseError {
+pub(crate) fn transport(e: impl std::fmt::Display) -> OpnsenseError {
     OpnsenseError::Transport(e.to_string())
 }
 
