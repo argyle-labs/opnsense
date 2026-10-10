@@ -5,6 +5,7 @@
 //! die on every start, so Insight stops updating while the service looks
 //! configured.
 
+use plugin_toolkit::clap;
 use plugin_toolkit::reqwest;
 use plugin_toolkit::serde_json::{Value, json};
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,34 @@ struct ServiceRow {
     running: Value,
 }
 
+/// Lines of `log` matching `phrase` since `log.valid_from`. Only
+/// `searchPhrase`/`validFrom` are read from the query string server-side;
+/// paging is read from the POST body.
+async fn search_log(
+    client: &reqwest::Client,
+    cfg: &Config,
+    log: &LogSource,
+    phrase: &str,
+) -> Result<Vec<String>, OpnsenseError> {
+    let url = cfg.api_url(&format!(
+        "diagnostics/log/{}/{}?searchPhrase={}&validFrom={}",
+        log.module,
+        log.scope,
+        query_escape(phrase),
+        log.valid_from
+    ));
+    let body = json!({
+        "current": 1,
+        "rowCount": log.max_rows,
+        "searchPhrase": phrase,
+        "validFrom": log.valid_from.to_string(),
+    });
+    let rows: SearchResult<LogRow> =
+        plugin_toolkit::serde_json::from_value(post_json(client, &url, &body).await?)
+            .map_err(|e| OpnsenseError::Malformed(format!("log search: {e}")))?;
+    Ok(rows.rows.into_iter().map(|r| r.line).collect())
+}
+
 /// Read-only Insight health check over the REST API:
 /// `GET diagnostics/netflow/isEnabled`, `GET core/service/search`, and a
 /// crash-line search of the system log.
@@ -109,28 +138,9 @@ pub async fn diagnose(
         .find(|r| r.name == AGGREGATOR_SERVICE)
         .map(|r| truthy(&r.running));
 
-    // Only `searchPhrase`/`validFrom` are read from the query string server-side;
-    // paging is read from the POST body.
-    let url = cfg.api_url(&format!(
-        "diagnostics/log/{}/{}?searchPhrase={}&validFrom={}",
-        log.module,
-        log.scope,
-        query_escape(CRASH_PHRASE),
-        log.valid_from
-    ));
-    let body = json!({
-        "current": 1,
-        "rowCount": log.max_rows,
-        "searchPhrase": CRASH_PHRASE,
-        "validFrom": log.valid_from.to_string(),
-    });
-    let rows: SearchResult<LogRow> =
-        plugin_toolkit::serde_json::from_value(post_json(client, &url, &body).await?)
-            .map_err(|e| OpnsenseError::Malformed(format!("log search: {e}")))?;
+    let rows = search_log(client, cfg, log, CRASH_PHRASE).await?;
     let evidence: Vec<String> = rows
-        .rows
         .into_iter()
-        .map(|r| r.line)
         .filter(|l| {
             !l.contains(NOT_CORRUPTION) && CORRUPTION_SIGNATURES.iter().any(|sig| l.contains(sig))
         })
@@ -164,84 +174,208 @@ pub async fn diagnose(
     })
 }
 
+/// How the repair treats the NetFlow databases.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairMode {
+    /// Restart the aggregator: on start it runs `PRAGMA integrity_check` on
+    /// every `/var/netflow/*.sqlite`, rebuilds malformed ones in place from a
+    /// dump, and renames unreadable ones to `<file>.<timestamp>.bck`. History
+    /// in healthy databases is kept.
+    #[default]
+    Restart,
+    /// Delete every NetFlow database and start empty (`netflow flush`).
+    Flush,
+}
+
+/// What the aggregator's startup check did to one database, from its syslog
+/// lines (`sqlite3 repair <f>` / `sqlite3 <f> doesn't look like a database,
+/// renamed to <bck>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DbEvent {
+    /// Malformed; rebuilt in place from a dump.
+    Repaired { file: String },
+    /// A rebuild started but its `[done]` line is not (yet) logged.
+    RepairIncomplete { file: String },
+    /// Not a database at all; moved aside, and recreated empty by the aggregator.
+    Quarantined { file: String, moved_to: String },
+}
+
+pub(crate) fn db_events(lines: &[String]) -> Vec<DbEvent> {
+    let mut started: Vec<String> = Vec::new();
+    let mut done: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for l in lines {
+        let Some(i) = l.find("sqlite3 ") else {
+            continue;
+        };
+        let rest = &l[i + "sqlite3 ".len()..];
+        if let Some(f) = rest.strip_prefix("repair ") {
+            match f.trim().strip_suffix("[done]") {
+                Some(f) => done.push(f.trim().to_string()),
+                None => started.push(f.trim().to_string()),
+            }
+        } else if let Some((f, to)) = rest.split_once(" doesn't look like a database, renamed to ")
+        {
+            out.push(DbEvent::Quarantined {
+                file: f.trim().to_string(),
+                moved_to: to.trim().to_string(),
+            });
+        }
+    }
+    for f in done.iter() {
+        out.push(DbEvent::Repaired { file: f.clone() });
+    }
+    for f in started.into_iter().filter(|f| !done.contains(f)) {
+        out.push(DbEvent::RepairIncomplete { file: f });
+    }
+    out
+}
+
+/// REST limits of the repair, stated in every plan.
+pub const REPAIR_LIMITS: &[&str] = &[
+    "quarantined .bck files cannot be pruned: no endpoint deletes individual files, and `netflow flush` removes only *.sqlite",
+    "the pidfile cannot be inspected or removed over REST; the restart goes through rc.d, whose check_pidfile ignores a pidfile whose process is gone",
+    "only databases the startup check acted on are listed; passing databases are not enumerated (no endpoint lists /var/netflow)",
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InsightRepair {
     pub diagnosis: InsightDiagnosis,
+    pub mode: RepairMode,
     /// False when the verdict is `disabled`, or not `corrupt` without `force`.
     pub warranted: bool,
     pub dry_run: bool,
     pub executed: bool,
+    /// Per-database results of the startup integrity check (restart mode).
+    pub db_events: Vec<DbEvent>,
     /// Aggregator state read back after the repair.
     pub running_after: Option<bool>,
     pub steps: Vec<String>,
-    /// Set when a step failed after the databases were already flushed.
+    pub limits: Vec<String>,
+    /// Set when a step failed after the first write.
     pub error: Option<String>,
 }
 
-/// Repair a corrupt Insight database. Dry run unless `execute`; without
-/// `force` it only acts on a `corrupt` verdict.
-///
-/// `diagnostics/netflow/reset` runs configd `netflow flush`: stop flowd and
-/// the aggregator, delete `/var/netflow/*.sqlite` and `flowd.log*`, start
-/// both. The aggregator is then restarted through the service API so its
-/// pidfile is rewritten. All collected Insight history is lost.
-pub async fn repair(
-    client: &reqwest::Client,
-    cfg: &Config,
-    log: &LogSource,
-    execute: bool,
-    force: bool,
-) -> Result<InsightRepair, OpnsenseError> {
-    let diagnosis = diagnose(client, cfg, log).await?;
-    // Without local collection there is no aggregator to restart.
-    let warranted = diagnosis.verdict != InsightVerdict::Disabled
-        && (force || diagnosis.verdict == InsightVerdict::Corrupt);
-    let mut out = InsightRepair {
-        diagnosis,
-        warranted,
-        dry_run: !execute,
-        executed: false,
-        running_after: None,
-        error: None,
-        steps: if warranted {
-            vec![
-                "POST diagnostics/netflow/reset (flush NetFlow databases; Insight history is lost)"
-                    .to_string(),
-                format!("POST core/service/restart/{AGGREGATOR_SERVICE}"),
-            ]
-        } else {
-            Vec::new()
-        },
-    };
-    if !execute || !warranted {
-        return Ok(out);
-    }
-    let reset = post_json(
-        client,
-        &cfg.api_url("diagnostics/netflow/reset"),
-        &json!({}),
-    )
-    .await?;
-    let status = reset.get("status").and_then(Value::as_str).unwrap_or("");
-    if status.is_empty() || status == "failed" {
-        return Err(OpnsenseError::Rejected {
-            result: status.to_string(),
-            body: reset.to_string(),
-        });
-    }
-    // The flush is done: from here the plan is reported as executed, with any
-    // later failure attached rather than returned as a bare error.
-    out.executed = true;
-    let restart = post_json(
+async fn restart_aggregator(client: &reqwest::Client, cfg: &Config) -> Option<String> {
+    match post_json(
         client,
         &cfg.api_url(&format!("core/service/restart/{AGGREGATOR_SERVICE}")),
         &json!({}),
     )
-    .await;
-    match restart {
-        Ok(v) if v.get("result").and_then(Value::as_str) == Some("ok") => {}
-        Ok(v) => out.error = Some(format!("aggregator restart rejected: {v}")),
-        Err(e) => out.error = Some(format!("aggregator restart: {e}")),
+    .await
+    {
+        Ok(v) if v.get("result").and_then(Value::as_str) == Some("ok") => None,
+        Ok(v) => Some(format!("aggregator restart rejected: {v}")),
+        Err(e) => Some(format!("aggregator restart: {e}")),
+    }
+}
+
+/// Repair a corrupt Insight database. Dry run unless `execute`; without
+/// `force` it only acts on a `corrupt` verdict, and never on `disabled`.
+///
+/// [`RepairMode::Restart`] (default) restarts the aggregator, whose startup
+/// check repairs or quarantines only the bad databases, waits `settle`, and
+/// reads the per-database results from the log. [`RepairMode::Flush`] runs
+/// `diagnostics/netflow/reset` (configd `netflow flush`: stop, delete
+/// `/var/netflow/*.sqlite` and `flowd.log*`, start) and then restarts the
+/// aggregator; all Insight history is lost.
+pub async fn repair(
+    client: &reqwest::Client,
+    cfg: &Config,
+    log: &LogSource,
+    mode: RepairMode,
+    settle: std::time::Duration,
+    execute: bool,
+    force: bool,
+) -> Result<InsightRepair, OpnsenseError> {
+    let diagnosis = diagnose(client, cfg, log).await?;
+    let warranted = diagnosis.verdict != InsightVerdict::Disabled
+        && (force || diagnosis.verdict == InsightVerdict::Corrupt);
+    let steps = match (warranted, mode) {
+        (false, _) => Vec::new(),
+        (true, RepairMode::Restart) => vec![
+            format!(
+                "POST core/service/restart/{AGGREGATOR_SERVICE} (startup integrity check + targeted repair)"
+            ),
+            format!(
+                "wait {}s, then read `sqlite3` lines from the {}/{} log",
+                settle.as_secs(),
+                log.module,
+                log.scope
+            ),
+        ],
+        (true, RepairMode::Flush) => vec![
+            "POST diagnostics/netflow/reset (flush NetFlow databases; Insight history is lost)"
+                .to_string(),
+            format!("POST core/service/restart/{AGGREGATOR_SERVICE}"),
+        ],
+    };
+    let mut out = InsightRepair {
+        diagnosis,
+        mode,
+        warranted,
+        dry_run: !execute,
+        executed: false,
+        db_events: Vec::new(),
+        running_after: None,
+        steps,
+        limits: REPAIR_LIMITS.iter().map(|s| s.to_string()).collect(),
+        error: None,
+    };
+    if !execute || !warranted {
+        return Ok(out);
+    }
+    let since = crate::tools::unix_now().saturating_sub(5);
+    match mode {
+        RepairMode::Restart => {
+            if let Some(e) = restart_aggregator(client, cfg).await {
+                return Err(OpnsenseError::Rejected {
+                    result: "restart".to_string(),
+                    body: e,
+                });
+            }
+            out.executed = true;
+            tokio::time::sleep(settle).await;
+            let after = LogSource {
+                valid_from: since,
+                ..log.clone()
+            };
+            match search_log(client, cfg, &after, "sqlite3").await {
+                Ok(lines) => out.db_events = db_events(&lines),
+                Err(e) => out.error = Some(format!("log read-back: {e}")),
+            }
+        }
+        RepairMode::Flush => {
+            let reset = post_json(
+                client,
+                &cfg.api_url("diagnostics/netflow/reset"),
+                &json!({}),
+            )
+            .await?;
+            let status = reset.get("status").and_then(Value::as_str).unwrap_or("");
+            if status.is_empty() || status == "failed" {
+                return Err(OpnsenseError::Rejected {
+                    result: status.to_string(),
+                    body: reset.to_string(),
+                });
+            }
+            // The flush is done: later failures are attached, not returned bare.
+            out.executed = true;
+            out.error = restart_aggregator(client, cfg).await;
+        }
     }
     match get_json::<SearchResult<ServiceRow>>(client, &cfg.api_url("core/service/search")).await {
         Ok(services) => {
@@ -253,6 +387,12 @@ pub async fn repair(
         }
         Err(e) if out.error.is_none() => out.error = Some(format!("read-back: {e}")),
         Err(_) => {}
+    }
+    if mode == RepairMode::Restart && out.running_after == Some(false) && out.error.is_none() {
+        out.error = Some(
+            "aggregator still not running after the targeted repair; retry with --mode flush"
+                .to_string(),
+        );
     }
     Ok(out)
 }
@@ -469,7 +609,16 @@ mod tests {
             ),
         ];
         run(&routes, |c, cfg| async move {
-            repair(&c, &cfg, &LogSource::system_since(0), execute, force).await
+            repair(
+                &c,
+                &cfg,
+                &LogSource::system_since(0),
+                RepairMode::Flush,
+                std::time::Duration::ZERO,
+                execute,
+                force,
+            )
+            .await
         })
     }
 
@@ -535,7 +684,16 @@ mod tests {
             ("POST", "/api/diagnostics/log/core/system", 200, MALFORMED),
         ];
         let (r, seen) = run(&routes, |c, cfg| async move {
-            repair(&c, &cfg, &LogSource::system_since(0), true, true).await
+            repair(
+                &c,
+                &cfg,
+                &LogSource::system_since(0),
+                RepairMode::Restart,
+                std::time::Duration::ZERO,
+                true,
+                true,
+            )
+            .await
         });
         let r = r.unwrap();
         assert!(!r.warranted && !r.executed);
@@ -562,7 +720,16 @@ mod tests {
             ),
         ];
         let (r, _) = run(&routes, |c, cfg| async move {
-            repair(&c, &cfg, &LogSource::system_since(0), true, false).await
+            repair(
+                &c,
+                &cfg,
+                &LogSource::system_since(0),
+                RepairMode::Flush,
+                std::time::Duration::ZERO,
+                true,
+                false,
+            )
+            .await
         });
         let r = r.unwrap();
         assert!(r.executed);
@@ -615,6 +782,101 @@ mod tests {
             r#"{"netflow_igb1":{"if":"igb1","SrcIPaddresses":3,"DstIPaddresses":4}}"#,
         );
         assert!(!b.at_risk && b.remedy.is_none());
+    }
+
+    const REPAIR_LINES: &str = r#"{"rows":[
+        {"line":"flowd_aggregate.py: sqlite3 repair /var/netflow/src_addr_000300.sqlite"},
+        {"line":"flowd_aggregate.py: sqlite3 repair /var/netflow/src_addr_000300.sqlite [done]"},
+        {"line":"flowd_aggregate.py: sqlite3 repair /var/netflow/dst_port_000300.sqlite"},
+        {"line":"flowd_aggregate.py: sqlite3 /var/netflow/interface_000030.sqlite doesn't look like a database, renamed to /var/netflow/interface_000030.sqlite.20260101120000.bck "}
+    ]}"#;
+
+    fn restart_run(
+        after_services: &str,
+        execute: bool,
+    ) -> (Result<InsightRepair, OpnsenseError>, Vec<Seen>) {
+        let routes: Vec<Route> = vec![
+            ("GET", "/api/diagnostics/netflow/isEnabled", 200, ENABLED),
+            ("GET", "/api/core/service/search", 200, STOPPED),
+            ("GET", "/api/core/service/search", 200, after_services),
+            ("POST", "/api/diagnostics/log/core/system", 200, MALFORMED),
+            (
+                "POST",
+                "/api/diagnostics/log/core/system",
+                200,
+                REPAIR_LINES,
+            ),
+            (
+                "POST",
+                "/api/core/service/restart/flowd_aggregate",
+                200,
+                r#"{"result":"ok"}"#,
+            ),
+        ];
+        run(&routes, |c, cfg| async move {
+            repair(
+                &c,
+                &cfg,
+                &LogSource::system_since(0),
+                RepairMode::default(),
+                std::time::Duration::ZERO,
+                execute,
+                false,
+            )
+            .await
+        })
+    }
+
+    #[test]
+    fn default_mode_is_the_targeted_restart() {
+        let (r, seen) = restart_run(RUNNING, false);
+        let r = r.unwrap();
+        assert_eq!(r.mode, RepairMode::Restart);
+        assert!(r.steps[0].contains("startup integrity check"));
+        assert_eq!(r.limits.len(), REPAIR_LIMITS.len());
+        assert!(
+            !seen
+                .iter()
+                .any(|s| s.method == "POST" && !s.path().contains("/log/"))
+        );
+    }
+
+    #[test]
+    fn targeted_restart_reports_per_database_results_and_never_flushes() {
+        let (r, seen) = restart_run(RUNNING, true);
+        let r = r.unwrap();
+        assert!(r.executed && r.error.is_none(), "{r:?}");
+        assert_eq!(r.running_after, Some(true));
+        assert_eq!(
+            r.db_events,
+            vec![
+                DbEvent::Quarantined {
+                    file: "/var/netflow/interface_000030.sqlite".into(),
+                    moved_to: "/var/netflow/interface_000030.sqlite.20260101120000.bck".into(),
+                },
+                DbEvent::Repaired {
+                    file: "/var/netflow/src_addr_000300.sqlite".into()
+                },
+                DbEvent::RepairIncomplete {
+                    file: "/var/netflow/dst_port_000300.sqlite".into()
+                },
+            ]
+        );
+        assert!(!seen.iter().any(|s| s.path().contains("reset")));
+        let log_reads: Vec<&Seen> = seen.iter().filter(|s| s.path().contains("/log/")).collect();
+        assert!(
+            log_reads[1].url.contains("searchPhrase=sqlite3"),
+            "{}",
+            log_reads[1].url
+        );
+    }
+
+    #[test]
+    fn targeted_restart_that_leaves_it_down_points_at_flush() {
+        let (r, _) = restart_run(STOPPED, true);
+        let r = r.unwrap();
+        assert!(r.executed);
+        assert!(r.error.unwrap().contains("--mode flush"));
     }
 
     #[test]
