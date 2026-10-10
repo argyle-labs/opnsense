@@ -23,6 +23,7 @@
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
 //!   - `opnsense.pia.regions`                   PIA regions + WireGuard servers from PIA's public list
+//!   - `opnsense.pia.rank`                      rank PIA regions by firewall-measured RTT/loss
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
@@ -677,4 +678,47 @@ async fn opnsense_pia_regions(
         .build()
         .map_err(|e| anyhow!("client build: {e}"))?;
     Ok(crate::pia_servers::fetch(&client, !args.all).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.rank
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RankArgs {
+    /// Registered opnsense endpoint name (the probes run on it).
+    #[arg(long)]
+    pub name: String,
+    /// Region ids to probe (repeatable). Omit for every port-forward region.
+    #[arg(long = "region")]
+    #[serde(default)]
+    pub regions: Vec<String>,
+    /// Ping window per target, in seconds.
+    #[arg(long, default_value_t = 5)]
+    #[serde(default = "default_probe_secs")]
+    pub probe_secs: u64,
+}
+
+fn default_probe_secs() -> u64 {
+    crate::rank::Thresholds::default().probe_secs
+}
+
+/// Rank PIA port-forward regions by expected throughput (1/RTT, scaled by
+/// loss), measured with ping jobs on the firewall. Changes no configuration;
+/// the transient ping jobs are removed afterwards.
+// Creates (and removes) transient ping jobs on the firewall.
+#[orca_tool(domain = "opnsense", verb = "pia.rank", role = "admin")]
+async fn opnsense_pia_rank(args: RankArgs, ctx: &ToolCtx) -> Result<Vec<crate::rank::Ranked>> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let public = plugin_toolkit::api_client::ApiClientBuilder::new()
+        .build()
+        .map_err(|e| anyhow!("client build: {e}"))?;
+    let regions = crate::pia_servers::fetch(&public, true).await?;
+    let th = crate::rank::Thresholds {
+        probe_secs: args.probe_secs,
+        ..Default::default()
+    };
+    Ok(crate::rank::rank(&client, &cfg, &regions, &args.regions, &th).await?)
 }

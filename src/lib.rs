@@ -22,6 +22,7 @@ pub mod insight;
 pub mod pia;
 pub mod pia_servers;
 pub mod probe;
+pub mod rank;
 #[cfg(test)]
 mod testkit;
 pub mod tools;
