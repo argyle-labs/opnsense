@@ -98,6 +98,65 @@ pub async fn fetch(
     parse(&body, port_forward_only)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RegionCheck {
+    pub peer: String,
+    pub server_ip: String,
+    /// Region id the server belongs to, if it is in the online list.
+    pub region: Option<String>,
+    pub region_name: Option<String>,
+    pub port_forward: Option<bool>,
+    pub expected: Option<String>,
+    /// Empty when the peer is on a known, port-forwarding, expected region.
+    pub problems: Vec<String>,
+}
+
+/// `vpn.region.correct` for one peer: map its endpoint IP to a region in the
+/// (online, WireGuard) server list and check port forwarding and, when
+/// given, the expected region id.
+pub fn region_check(
+    regions: &[PiaRegion],
+    peer: &str,
+    server_ip: &str,
+    expected: Option<&str>,
+) -> RegionCheck {
+    let found = regions
+        .iter()
+        .find(|r| r.wireguard.iter().any(|s| s.ip == server_ip));
+    let mut problems = Vec::new();
+    match found {
+        None => problems.push(format!(
+            "{server_ip} is not in PIA's online WireGuard server list (offline or retired server)"
+        )),
+        Some(r) if !r.port_forward => problems.push(format!(
+            "region {} ({}) does not support port forwarding",
+            r.id, r.name
+        )),
+        Some(_) => {}
+    }
+    if let Some(want) = expected {
+        if !regions.iter().any(|r| r.id == want) {
+            problems.push(format!(
+                "expected region {want:?} is not a known online region id (e.g. Montreal is `ca`)"
+            ));
+        } else if found.is_some_and(|r| r.id != want) {
+            problems.push(format!(
+                "connected to region {} but {want} is expected",
+                found.map(|r| r.id.as_str()).unwrap_or("")
+            ));
+        }
+    }
+    RegionCheck {
+        peer: peer.to_string(),
+        server_ip: server_ip.to_string(),
+        region: found.map(|r| r.id.clone()),
+        region_name: found.map(|r| r.name.clone()),
+        port_forward: found.map(|r| r.port_forward),
+        expected: expected.map(str::to_string),
+        problems,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -145,5 +204,25 @@ pub(crate) mod tests {
         let (out, seen) = crate::testkit::run(&routes, |c, _| async move { fetch(&c, true).await });
         assert_eq!(out.unwrap().len(), 2);
         assert_eq!(seen[0].url, SERVER_LIST_URL);
+    }
+    #[test]
+    fn region_check_maps_ip_to_region() {
+        let all = parse(LIST, false).unwrap();
+        let c = region_check(&all, "pia-ca", "198.51.100.3", Some("ca"));
+        assert_eq!(c.region.as_deref(), Some("ca"));
+        assert!(c.problems.is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn region_check_problems() {
+        let all = parse(LIST, false).unwrap();
+        let c = region_check(&all, "p", "198.51.100.9", None);
+        assert!(c.problems[0].contains("does not support port forwarding"));
+        let c = region_check(&all, "p", "203.0.113.99", None);
+        assert!(c.problems[0].contains("not in PIA's online"));
+        let c = region_check(&all, "p", "198.51.100.1", Some("ca_montreal"));
+        assert!(c.problems[0].contains("not a known online region id"));
+        let c = region_check(&all, "p", "198.51.100.1", Some("nl_amsterdam"));
+        assert!(c.problems[0].contains("connected to region ca but nl_amsterdam"));
     }
 }

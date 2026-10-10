@@ -12,9 +12,15 @@ Severity: 🔴 breaks traffic/leaks · 🟠 degrades · 🟡 hygiene.
 > **Status:** implemented over the REST API: `vpn.tunnel.handshake`,
 > `vpn.gateway.vip_drift`, `pf.alias.synced`, `pf.nat.inbound`,
 > `leak.killswitch` (MVC rules only; `skiprulewhengwdown` has no endpoint),
-> `gw.stale` (listed by `opnsense.pia.status`) and `insight.aggregator`, rolled
-> up by `service.status`. Not yet implemented: `vpn.region.correct`,
-> `vpn.monitor.antipattern`, `insight.db_bloat`, `host.varlog_ramdisk`.
+> `gw.stale` (listed by `opnsense.pia.status`), `vpn.monitor.antipattern`
+> (`pia.status`, advisory), `vpn.region.correct` (`opnsense.pia.region.check`:
+> the live server's region from PIA's server list; `PIAWireguard.json`'s
+> `regionId` is not readable over REST), `insight.aggregator`
+> (`insight.diagnose`/`.repair`), `insight.db_bloat` (`insight.bloat`: fs
+> headroom + flow-cache cardinality; per-database sizes are not exposed) and
+> `host.varlog_ramdisk` (`host.varlog`), all rolled up by `service.status`.
+> Repairs other than `insight.repair`, `pia.gateway.sync` and `pia.failover`
+> are detect-only.
 
 ## PIA WireGuard VPN
 

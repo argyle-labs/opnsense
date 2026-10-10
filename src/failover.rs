@@ -61,6 +61,15 @@ pub(crate) async fn list_peers(
         .collect())
 }
 
+/// Enabled peers attached to `instance`.
+pub(crate) fn active_on(peers: &[(Peer, String)], instance: &str) -> Vec<Peer> {
+    peers
+        .iter()
+        .filter(|(p, servers)| p.enabled && servers.split(',').any(|s| s.trim() == instance))
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
 /// Candidates: peers attached to `instance` — the named ones in the given
 /// order, else all of them sorted by name. A named peer that is unknown, not
 /// on the instance, or repeated is an error.

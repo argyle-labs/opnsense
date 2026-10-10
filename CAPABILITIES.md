@@ -16,10 +16,13 @@ generic `service.*` surface — no per-plugin tools. Runtimes: **vm**.
     Design + field gotchas: [`docs/pia-vpn-failover.md`](docs/pia-vpn-failover.md)
 - [x] `status` — `service.status` rolls up the Insight and PIA checks into
   `healthy` + `detail` findings (`ServiceInfo` has no opnsense variant yet)
-  - [x] **Insight/NetFlow** — `opnsense.insight.diagnose` / `.repair`
-  - [ ] remaining registry entries without an implementation: `vpn.region.correct`,
-    `vpn.monitor.antipattern`, `insight.db_bloat`, `host.varlog_ramdisk`. Full
-    registry: [`docs/diagnostics.md`](docs/diagnostics.md)
+  - [x] **Insight/NetFlow** — `opnsense.insight.diagnose` / `.repair` / `.bloat`
+  - [x] **VPN region + monitor hygiene** — `opnsense.pia.region.check`,
+    monitor antipatterns in `opnsense.pia.status`
+  - [x] **Host** — `opnsense.host.varlog` (`/var/log` RAM-disk headroom)
+  - Every registry entry has a detection; see
+    [`docs/diagnostics.md`](docs/diagnostics.md) for what is detect-only and
+    what REST cannot expose
 
 > Declarative descriptor is implemented and the plugin **registers + loads live**
 > in orca today (`service.list` shows it). `workload_spec` and the generic

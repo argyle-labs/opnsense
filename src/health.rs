@@ -26,6 +26,8 @@ pub(crate) struct Inputs {
     pub pia: Option<PiaStatus>,
     pub varlog: Check<VarLogCheck>,
     pub bloat: Check<crate::insight::BloatCheck>,
+    /// `None` when the box has no PIA WireGuard instance.
+    pub regions: Option<Check<Vec<crate::pia_servers::RegionCheck>>>,
 }
 
 pub(crate) fn summarize(i: &Inputs) -> Rollup {
@@ -109,6 +111,15 @@ pub(crate) fn summarize(i: &Inputs) -> Rollup {
                 .iter()
                 .map(|m| format!("pia gateway {} {}", m.gateway, m.problem)),
         );
+        match &i.regions {
+            Some(Check::Ok { value }) => findings.extend(value.iter().flat_map(|c| {
+                c.problems
+                    .iter()
+                    .map(move |p| format!("pia region ({}): {p}", c.peer))
+            })),
+            Some(Check::Error { message }) => unverified.push(format!("pia region: {message}")),
+            None => {}
+        }
         if !p.stale_gateways.is_empty() {
             findings.push(format!(
                 "pia: stale gateways enabled but down: {}",
@@ -153,12 +164,67 @@ pub async fn rollup(client: &reqwest::Client, cfg: &Config, log: &LogSource) -> 
     )
     .await
     .into();
+    let regions = match &pia {
+        None => None,
+        Some(_) => Some(region_checks_public(client, cfg).await.into()),
+    };
     summarize(&Inputs {
         insight,
         pia,
         varlog,
         bloat,
+        regions,
     })
+}
+
+/// How long `service.status` reuses a fetched PIA server list.
+pub const SERVER_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A value fetched at most once per TTL.
+pub(crate) struct TtlCache<T> {
+    slot: std::sync::Mutex<Option<(std::time::Instant, T)>>,
+}
+
+impl<T: Clone> TtlCache<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self, now: std::time::Instant, ttl: std::time::Duration) -> Option<T> {
+        let slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref()
+            .filter(|(at, _)| now.duration_since(*at) < ttl)
+            .map(|(_, v)| v.clone())
+    }
+
+    pub(crate) fn put(&self, now: std::time::Instant, v: T) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((now, v));
+    }
+}
+
+static SERVER_LIST: TtlCache<Vec<crate::pia_servers::PiaRegion>> = TtlCache::new();
+
+/// Region checks against PIA's public server list (fetched from orca, cached
+/// for [`SERVER_LIST_TTL`]).
+async fn region_checks_public(
+    client: &reqwest::Client,
+    cfg: &Config,
+) -> Result<Vec<crate::pia_servers::RegionCheck>, OpnsenseError> {
+    let now = std::time::Instant::now();
+    let regions = match SERVER_LIST.get(now, SERVER_LIST_TTL) {
+        Some(r) => r,
+        None => {
+            let public = plugin_toolkit::api_client::ApiClientBuilder::new()
+                .build()
+                .map_err(|e| OpnsenseError::Transport(format!("client build: {e}")))?;
+            let r = crate::pia_servers::fetch(&public, false).await?;
+            SERVER_LIST.put(now, r.clone());
+            r
+        }
+    };
+    crate::pia::region_checks(client, cfg, &regions, None, None).await
 }
 
 #[cfg(test)]
@@ -179,7 +245,57 @@ mod tests {
             ("GET", "/api/wireguard/service/show", 200, show),
             ("GET", "/api/diagnostics/system/systemDisk", 200, OK_DISK),
             ("GET", "/api/diagnostics/netflow/cacheStats", 200, "{}"),
+            (
+                "GET",
+                "/vpninfo/servers/v6",
+                200,
+                crate::pia_servers::tests::LIST,
+            ),
+            (
+                "GET",
+                "/api/wireguard/client/searchClient",
+                200,
+                PIA_CLIENTS,
+            ),
         ]
+    }
+
+    const PIA_CLIENTS: &str = r#"{"rows":[{"uuid":"a","name":"pia-ca","enabled":"1","serveraddress":"198.51.100.1","servers":"PIA"}]}"#;
+
+    #[test]
+    fn ttl_cache_expires() {
+        let c: TtlCache<u8> = TtlCache::new();
+        let t0 = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(300);
+        assert_eq!(c.get(t0, ttl), None);
+        c.put(t0, 7);
+        assert_eq!(
+            c.get(t0 + std::time::Duration::from_secs(299), ttl),
+            Some(7)
+        );
+        assert_eq!(c.get(t0 + ttl, ttl), None);
+    }
+
+    #[test]
+    fn a_non_port_forward_region_is_a_finding() {
+        let mut routes = base(crate::wireguard::tests::SHOW, RUNNING);
+        let east = r#"{"rows":[{"uuid":"a","name":"pia-east","enabled":"1","serveraddress":"198.51.100.9","servers":"PIA"}]}"#;
+        routes.insert(0, ("GET", "/api/wireguard/client/searchClient", 200, east));
+        routes.extend(
+            crate::pia::tests::status_routes(crate::pia::tests::RULES)
+                .into_iter()
+                .skip(1),
+        );
+        let search = r#"{"rows":[{"uuid":"1111-2222","name":"pia_vancouver_port","type":"port","description":"","enabled":"1"}]}"#;
+        routes.push(("GET", "/api/firewall/alias/searchItem", 200, search));
+        let r = go(&routes);
+        assert!(!r.healthy);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.starts_with("pia region (pia-east): region us_east")),
+            "{r:?}"
+        );
     }
 
     #[test]
