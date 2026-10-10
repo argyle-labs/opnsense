@@ -117,6 +117,23 @@ Valid region ids come from
 (NOT `ca_montreal`), `ca_toronto`, `ca_vancouver`, `nl_amsterdam` = Netherlands.
 Throughput is latency-bound from the US → prefer nearest PF-capable region.
 
+## What the plugin implements (verbs)
+
+| Need | Verb | Notes |
+|---|---|---|
+| Status fields | `pia.status` (`--live-port`) | `server_ip`, `rdr_present`, `alias_matches_live`, `varlog`; `last_remediation` is "not tracked" (stateless plugin) |
+| Forwarded port | `pia.port.acquire`, `pia.port.sync` | PIA's private CA needs `--allow-unverified-pia-tls` |
+| Stale gateways | `pia.gateways.converge` | disables (never deletes), one reconfigure, health-gated rollback; renames are report-only |
+| Kill switch + rdr | `pia.rules.ensure` | MVC rules only; legacy pairs need `--create-pass --sequence`; verified after apply, deleted on failure |
+| State flush | `--flush-host` on gateway.sync / failover / optimize; `pia.states.flush` | `diagnostics/firewall/killStates {"filter": ip}` |
+| Region policy | `--country` on rank / optimize | fail closed: unknown servers are excluded |
+| Anti-flap | `--min-dwell-secs` on optimize (default 1800) | last switch kept in `$ORCA_HOME/plugins/opnsense/dwell.json` |
+| Guards | `pia.guards` | route-to, MTU <= 1420, orphaned gateways, naming |
+
+Not reachable over REST, so reported rather than fixed:
+`skiprulewhengwdown` (no MVC model), interface MSS, legacy rules, and a
+filter savepoint (rules.ensure verifies and deletes instead).
+
 ## Cleanup the plugin should reconcile
 
 Field state is a half-finished Sweden→Vancouver→Montreal migration:

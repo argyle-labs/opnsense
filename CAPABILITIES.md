@@ -9,10 +9,17 @@ generic `service.*` surface — no per-plugin tools. Runtimes: **vm**.
 - [ ] `configure` — apply opnsense config via its upstream API
   - [ ] **PIA WireGuard + VPN failover** — partial, and only as `opnsense.pia.*`
     tool verbs (dry run unless `--execute`); the generic `configure` hook does
-    not drive any of it. Done: tunnel/status reads, forwarded-port alias sync,
-    gateway far-VIP sync, handshake failover and throughput-ranked switching
-    between already-provisioned peers. Not done: PIA region/server
-    provisioning (token, `addKey`), and `skiprulewhengwdown` (no endpoint).
+    not drive any of it. Done: tunnel/status reads, forwarded-port
+    acquisition (`pia.port.acquire`) and alias sync, gateway far-VIP sync,
+    stale-gateway convergence (`pia.gateways.converge`), kill-switch + rdr
+    creation for MVC rules (`pia.rules.ensure`), handshake failover,
+    throughput-ranked switching between already-provisioned peers with a
+    country policy and minimum dwell, pf state flush after a change
+    (`--flush-host`, `pia.states.flush`) and the routing guards
+    (`pia.guards`). Not done: PIA region/server provisioning (token,
+    `addKey`); `skiprulewhengwdown` and the interface MSS (no REST
+    endpoint; reported, not set); legacy (non-MVC) rules are invisible to
+    the API.
     Design + field gotchas: [`docs/pia-vpn-failover.md`](docs/pia-vpn-failover.md)
 - [x] `status` — `service.status` rolls up the Insight and PIA checks into
   `healthy` + `detail` findings (`ServiceInfo` has no opnsense variant yet)
