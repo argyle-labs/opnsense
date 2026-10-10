@@ -62,8 +62,11 @@ fn server_ip(p: &Peer) -> Result<String, OpnsenseError> {
         })
 }
 
+/// Seconds since the last switch on an instance, by instance name.
+pub type LastSwitchAge<'a> = dyn Fn(&str) -> Option<u64> + Sync + 'a;
+
 /// Which peers [`optimize`] considers.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Selection<'a> {
     /// WireGuard instance; `None` picks the `*pia*` one.
     pub instance: Option<&'a str>,
@@ -71,6 +74,10 @@ pub struct Selection<'a> {
     pub peers: &'a [String],
     /// Server IPs the country policy allows; `None` means no policy.
     pub allowed_ips: Option<&'a [String]>,
+    /// Seconds since the last switch on the resolved instance, if known.
+    pub since_last_switch: Option<&'a LastSwitchAge<'a>>,
+    /// No switch is considered until this long after the last one.
+    pub min_dwell_secs: u64,
 }
 
 /// Evaluate, and with `execute` apply, a throughput-driven switch. `settle` is
@@ -134,6 +141,14 @@ pub async fn optimize(
         states_flushed: Vec::new(),
         excluded_by_policy: excluded.iter().map(|p| p.name.clone()).collect(),
     };
+    let age = sel.since_last_switch.and_then(|f| f(&instance));
+    if let Some(age) = age.filter(|a| *a < sel.min_dwell_secs) {
+        plan.reason = format!(
+            "last switch {age}s ago, inside the {}s minimum dwell; keeping {}",
+            sel.min_dwell_secs, current.name
+        );
+        return Ok(plan);
+    }
     let mut target: Option<Peer> = None;
     for round in 0..th.consecutive {
         if round > 0 {
@@ -286,6 +301,8 @@ mod tests {
         /// Answers for `setClient/c-ca`, in order (the revert is the second).
         ca_sets: Vec<(u16, &'a str)>,
         allowed: Option<Vec<String>>,
+        /// (seconds since last switch, minimum dwell)
+        dwell: Option<(u64, u64)>,
     }
 
     impl Case<'_> {
@@ -295,6 +312,7 @@ mod tests {
                 shows: vec![FRESH],
                 ca_sets: vec![(200, r#"{"result":"saved"}"#)],
                 allowed: None,
+                dwell: None,
             }
         }
 
@@ -353,12 +371,21 @@ mod tests {
                 routes.push(("POST", p, 200, "{}"));
             }
             let allowed = self.allowed.clone();
+            let (age, min_dwell_secs) = match self.dwell {
+                Some((a, m)) => (Some(a), m),
+                None => (None, 0),
+            };
             run(&routes, |c, cfg| async move {
                 optimize(
                     &c,
                     &cfg,
                     Selection {
                         allowed_ips: allowed.as_deref(),
+                        since_last_switch: Some(&|i: &str| {
+                            assert_eq!(i, "PIA");
+                            age
+                        }),
+                        min_dwell_secs,
                         ..Default::default()
                     },
                     &th,
@@ -415,6 +442,27 @@ mod tests {
         assert!(
             starts.iter().all(|i| *i < read),
             "all started before the single read"
+        );
+    }
+
+    #[test]
+    fn a_recent_switch_holds_until_the_dwell_passes() {
+        let r = (Some(100.0), Some(20.0), Some(40.0));
+        let mut case = Case::new(vec![r]);
+        case.dwell = Some((600, 1800));
+        let (p, seen) = case.go(fast(1), true);
+        let p = p.unwrap();
+        assert!(p.rounds.is_empty() && !p.executed, "{}", p.reason);
+        assert!(p.reason.contains("minimum dwell"));
+        assert!(
+            !seen.iter().any(|s| s.path().contains("/ping/")),
+            "no probes"
+        );
+        let mut case = Case::new(vec![r]);
+        case.dwell = Some((1800, 1800));
+        assert_eq!(
+            case.go(fast(1), false).0.unwrap().switch_to.as_deref(),
+            Some("pia-nl")
         );
     }
 
