@@ -19,6 +19,7 @@
 //!   - `opnsense.pia.forwarded_port`            read the PIA forwarded port from its alias
 //!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
+//!   - `opnsense.pia.port.acquire`              get the PIA forwarded port + publish it (dry run default)
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
@@ -988,4 +989,81 @@ async fn opnsense_pia_region_check(
         args.expect_region.as_deref(),
     )
     .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.port.acquire
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct PortAcquireArgs {
+    /// Registered opnsense endpoint name. PIA credentials are read from the
+    /// secrets `opnsense.<name>.pia_username` / `opnsense.<name>.pia_password`.
+    #[arg(long)]
+    pub name: String,
+    /// Forwarded-port alias. Omit to discover it.
+    #[arg(long)]
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// PIA gateway name. Omit to pick the single enabled gateway named `*pia*`.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// Required: PIA's port-forward API presents a private-CA certificate the
+    /// http capability cannot pin, so it is called without TLS verification.
+    #[arg(long)]
+    #[serde(default)]
+    pub allow_unverified_pia_tls: bool,
+    /// Bind the port and write the alias. Without it the verb only reserves
+    /// the port at PIA and reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// [MUTATES STATE with --execute] Acquire the PIA forwarded port
+/// (token, getSignature, bindPort against the connected server's tunnel
+/// gateway) and publish it to the port alias. Must run from an orca host that
+/// is routed out the PIA tunnel. Dry run by default.
+#[orca_tool(domain = "opnsense", verb = "pia.port.acquire", data_mutation = true)]
+async fn opnsense_pia_port_acquire(
+    args: PortAcquireArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::pia_pf::PfAcquire> {
+    require_admin(ctx)?;
+    if !args.allow_unverified_pia_tls {
+        bail!(
+            "PIA's port-forward API uses a private CA that cannot be pinned here; \
+             pass --allow-unverified-pia-tls to call it without TLS verification"
+        );
+    }
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let creds = crate::pia_pf::PiaCreds {
+        username: plugin_toolkit::secrets::resolve_scoped(
+            "opnsense",
+            &args.name,
+            "pia_username",
+            None,
+        )?,
+        password: plugin_toolkit::secrets::resolve_scoped(
+            "opnsense",
+            &args.name,
+            "pia_password",
+            None,
+        )?,
+    };
+    let public = plugin_toolkit::api_client::ApiClientBuilder::new()
+        .build()
+        .map_err(|e| anyhow!("client build: {e}"))?;
+    let pf = plugin_toolkit::api_client::ApiClientBuilder::new()
+        .insecure(true)
+        .build()
+        .map_err(|e| anyhow!("client build: {e}"))?;
+    let sel = crate::pia::PiaSelectors {
+        alias: args.alias,
+        gateway: args.gateway,
+        ..Default::default()
+    };
+    Ok(crate::pia_pf::acquire(&client, &cfg, &public, &pf, &creds, &sel, args.execute).await?)
 }
