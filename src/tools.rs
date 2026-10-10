@@ -20,6 +20,7 @@
 //!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
+//!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
@@ -539,6 +540,66 @@ async fn opnsense_pia_port_sync(args: PortSyncArgs, ctx: &ToolCtx) -> Result<cra
         &cfg,
         args.alias.as_deref(),
         args.port,
+        args.execute,
+    )
+    .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.gateway.sync
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct GatewaySyncArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub tunnel: TunnelStatusArgs,
+    /// PIA gateway name. Omit to pick the single enabled gateway named `*pia*`.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// The connected server's `server_vip`.
+    #[arg(long)]
+    pub address: String,
+    /// Seconds to wait after reconfiguring before the health gate.
+    #[arg(long, default_value_t = 30)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
+    /// Apply the change. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+fn default_settle_secs() -> u64 {
+    30
+}
+
+/// [MUTATES STATE with --execute] Re-point the PIA gateway's far-gateway
+/// address and reconfigure routes. If the tunnel or the gateway was healthy
+/// before and is not after `--settle-secs`, or the reconfigure fails, the old
+/// address is restored and the verb returns an error saying so. Dry run by
+/// default.
+#[orca_tool(domain = "opnsense", verb = "pia.gateway.sync", data_mutation = true)]
+async fn opnsense_pia_gateway_sync(
+    args: GatewaySyncArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::pia::GatewaySync> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.tunnel.name).await?;
+    let client = cfg.build_client()?;
+    let sel = crate::pia::PiaSelectors {
+        instance: args.tunnel.instance,
+        alias: None,
+        gateway: args.gateway,
+        stale_after_secs: args.tunnel.stale_after_secs,
+    };
+    Ok(crate::pia::sync_gateway(
+        &client,
+        &cfg,
+        &sel,
+        &args.address,
+        std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,
     )
     .await?)

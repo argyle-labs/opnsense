@@ -480,6 +480,230 @@ pub(crate) async fn reconfigure_aliases(
     Ok(())
 }
 
+/// Plan (and result) of re-pointing the PIA gateway at the live `server_vip`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GatewaySync {
+    pub gateway: String,
+    pub uuid: String,
+    pub current: String,
+    pub desired: String,
+    pub in_sync: bool,
+    /// Why the tunnel or gateway was already unhealthy before the change, if
+    /// it was. An unhealthy baseline disables the health-gate rollback.
+    pub baseline_problem: Option<String>,
+    pub dry_run: bool,
+    pub executed: bool,
+    pub steps: Vec<String>,
+}
+
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn status_is_down(status: &str) -> bool {
+    let st = status.to_ascii_lowercase();
+    st.contains("down") || st.contains("offline")
+}
+
+async fn save_gateway_address(
+    client: &reqwest::Client,
+    cfg: &Config,
+    uuid: &str,
+    address: &str,
+) -> Result<(), OpnsenseError> {
+    crate::post_write(
+        client,
+        &cfg.api_url(&format!("routing/settings/setGateway/{uuid}")),
+        &plugin_toolkit::serde_json::json!({"gateway_item": {"gateway": address}}),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn reconfigure_routes(client: &reqwest::Client, cfg: &Config) -> Result<(), OpnsenseError> {
+    let v = crate::post_json(
+        client,
+        &cfg.api_url("routing/settings/reconfigure"),
+        &plugin_toolkit::serde_json::json!({}),
+    )
+    .await?;
+    if field_str(&v, "status") != "ok" {
+        return Err(OpnsenseError::Rejected {
+            result: field_str(&v, "status"),
+            body: v.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Tunnel and gateway health, judged separately: `Err(reason)` for each part
+/// that is unhealthy or unreadable.
+#[derive(Debug, Clone)]
+struct GateReading {
+    tunnel: Result<(), String>,
+    gateway: Result<(), String>,
+}
+
+impl GateReading {
+    fn problem(&self) -> Option<String> {
+        let parts: Vec<&String> = [&self.tunnel, &self.gateway]
+            .into_iter()
+            .filter_map(|r| r.as_ref().err())
+            .collect();
+        (!parts.is_empty()).then(|| {
+            parts
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+
+    /// Parts that were healthy in `before` and are not now.
+    fn regressions_from(&self, before: &GateReading) -> Option<String> {
+        let mut out = Vec::new();
+        if let (Ok(()), Err(e)) = (&before.tunnel, &self.tunnel) {
+            out.push(e.clone());
+        }
+        if let (Ok(()), Err(e)) = (&before.gateway, &self.gateway) {
+            out.push(e.clone());
+        }
+        (!out.is_empty()).then(|| out.join("; "))
+    }
+}
+
+async fn gateway_gate(
+    client: &reqwest::Client,
+    cfg: &Config,
+    sel: &PiaSelectors,
+    uuid: &str,
+) -> GateReading {
+    let tunnel =
+        match tunnel_health(client, cfg, sel.instance.as_deref(), sel.stale_after_secs).await {
+            Ok(t) if t.healthy => Ok(()),
+            Ok(t) => Err(format!(
+                "no handshake within {}s on {}",
+                t.stale_after_secs, t.interface
+            )),
+            Err(e) => Err(format!("tunnel unreadable: {e}")),
+        };
+    let gateway = match pia_gateways(client, cfg).await {
+        Err(e) => Err(format!("gateways unreadable: {e}")),
+        Ok(gws) => match gws.iter().find(|g| g.uuid == uuid) {
+            None => Err(format!("gateway {uuid} no longer listed")),
+            Some(gw) if status_is_down(&gw.status) => {
+                Err(format!("gateway {} status {}", gw.name, gw.status))
+            }
+            Some(_) => Ok(()),
+        },
+    };
+    GateReading { tunnel, gateway }
+}
+
+/// Re-point the PIA gateway's far-gateway address at `address`. Dry run unless
+/// `execute`.
+///
+/// Applying runs `interface routes configure`, which churns routing. Tunnel
+/// handshake and gateway status are read before the change and again after
+/// `settle`; if either was healthy before and is not now, the old address is
+/// restored. A failed `reconfigure` after the save also restores it. A
+/// restored run returns [`OpnsenseError::RolledBack`]; a failed restore returns
+/// [`OpnsenseError::RollbackFailed`] with both addresses.
+///
+/// Cancelling the call (client timeout, daemon shutdown) during `settle`
+/// leaves the new address applied with no health gate; re-run
+/// `opnsense.pia.status` to check it.
+pub async fn sync_gateway(
+    client: &reqwest::Client,
+    cfg: &Config,
+    sel: &PiaSelectors,
+    address: &str,
+    settle: std::time::Duration,
+    execute: bool,
+) -> Result<GatewaySync, OpnsenseError> {
+    address
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| OpnsenseError::InvalidArgument(format!("{address:?} is not an IP address")))?;
+    let gw = choose_gateway(&pia_gateways(client, cfg).await?, sel.gateway.as_deref())?;
+    // searchGateway reports a legacy gateway's name as its uuid; setGateway on a
+    // non-UUID would create a new, incomplete gateway instead of editing it.
+    if !is_uuid(&gw.uuid) {
+        return Err(OpnsenseError::InvalidArgument(format!(
+            "gateway {} has no MVC uuid ({}); save it once in System > Gateways first",
+            gw.name, gw.uuid
+        )));
+    }
+    let in_sync = gw.address == address;
+    let baseline = gateway_gate(client, cfg, sel, &gw.uuid).await;
+    let mut plan = GatewaySync {
+        gateway: gw.name.clone(),
+        uuid: gw.uuid.clone(),
+        current: gw.address.clone(),
+        desired: address.to_string(),
+        in_sync,
+        baseline_problem: baseline.problem(),
+        dry_run: !execute,
+        executed: false,
+        steps: if in_sync {
+            Vec::new()
+        } else {
+            vec![
+                format!(
+                    "POST routing/settings/setGateway/{} gateway={address}",
+                    gw.uuid
+                ),
+                "POST routing/settings/reconfigure".to_string(),
+                format!(
+                    "wait {}s, then check handshake + gateway status; restore {} on failure",
+                    settle.as_secs(),
+                    gw.address
+                ),
+            ]
+        },
+    };
+    if !execute || in_sync {
+        return Ok(plan);
+    }
+    save_gateway_address(client, cfg, &gw.uuid, address).await?;
+    plan.executed = true;
+    let failure = match reconfigure_routes(client, cfg).await {
+        Err(e) => Some(format!("reconfigure: {e}")),
+        Ok(()) => {
+            tokio::time::sleep(settle).await;
+            gateway_gate(client, cfg, sel, &gw.uuid)
+                .await
+                .regressions_from(&baseline)
+                .map(|r| format!("health gate: {r}"))
+        }
+    };
+    if let Some(cause) = failure {
+        let restored = match save_gateway_address(client, cfg, &gw.uuid, &gw.address).await {
+            Ok(()) => reconfigure_routes(client, cfg).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = restored {
+            return Err(OpnsenseError::RollbackFailed {
+                what: format!("gateway {}", gw.name),
+                old: gw.address.clone(),
+                new: address.to_string(),
+                cause: format!("{cause}; restore failed: {e}"),
+            });
+        }
+        return Err(OpnsenseError::RolledBack {
+            what: format!("gateway {}", gw.name),
+            restored: gw.address.clone(),
+            attempted: address.to_string(),
+            cause,
+        });
+    }
+    Ok(plan)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -736,6 +960,220 @@ pub(crate) mod tests {
             .unwrap();
         assert!(plan.executed);
         assert!(plan.error.unwrap().contains("not applied"));
+    }
+
+    const GW_UUID: &str = "0b3c6a1e-1111-4a2b-9c3d-123456789abc";
+    const STALE_SHOW: &str = r#"{"rows":[
+        {"if":"wg4","type":"interface","ifname":"PIA"},
+        {"if":"wg4","type":"peer","ifname":"PIA","name":"p","latest-handshake-age":999}]}"#;
+
+    fn gw_rows(uuid: &str, status: &str) -> String {
+        json!({"rows":[{"uuid": uuid, "name":"GW_PIA_VANCOUVER","interface":"opt4",
+            "gateway":"10.21.128.1","disabled":false,"status": status}]})
+        .to_string()
+    }
+
+    /// Per-call bodies: `rows`/`shows` are answered in order (last repeats);
+    /// `sets`/`reconfs` likewise for writes.
+    struct GwMock<'a> {
+        rows: Vec<String>,
+        shows: Vec<&'a str>,
+        sets: Vec<(u16, &'a str)>,
+        reconfs: Vec<(u16, &'a str)>,
+    }
+
+    impl<'a> GwMock<'a> {
+        fn healthy() -> Self {
+            Self {
+                rows: vec![gw_rows(GW_UUID, "Online")],
+                shows: vec![SHOW],
+                sets: vec![(200, r#"{"result":"saved"}"#)],
+                reconfs: vec![(200, r#"{"status":"ok"}"#)],
+            }
+        }
+
+        fn go(
+            &self,
+            address: &str,
+            execute: bool,
+        ) -> (Result<GatewaySync, OpnsenseError>, Vec<Seen>) {
+            let set = format!("/api/routing/settings/setGateway/{GW_UUID}");
+            let mut routes: Vec<Route> = Vec::new();
+            for r in &self.rows {
+                routes.push(("GET", "/api/routing/settings/searchGateway", 200, r));
+            }
+            for sh in &self.shows {
+                routes.push(("GET", "/api/wireguard/service/show", 200, sh));
+            }
+            for (st, b) in &self.sets {
+                routes.push(("POST", &set, *st, b));
+            }
+            for (st, b) in &self.reconfs {
+                routes.push(("POST", "/api/routing/settings/reconfigure", *st, b));
+            }
+            let sel = PiaSelectors {
+                stale_after_secs: 180,
+                ..Default::default()
+            };
+            run(&routes, |c, cfg| async move {
+                sync_gateway(&c, &cfg, &sel, address, std::time::Duration::ZERO, execute).await
+            })
+        }
+    }
+
+    /// Assert a `RolledBack` error naming the old/new addresses; returns the cause.
+    fn assert_rolled_back(out: Result<GatewaySync, OpnsenseError>, cause_has: &str) -> String {
+        match out {
+            Err(OpnsenseError::RolledBack {
+                restored,
+                attempted,
+                cause,
+                ..
+            }) => {
+                assert_eq!(
+                    (restored.as_str(), attempted.as_str()),
+                    ("10.21.128.1", "10.20.128.1")
+                );
+                assert!(cause.contains(cause_has), "{cause}");
+                cause
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+    }
+
+    fn sets(seen: &[Seen]) -> Vec<&Seen> {
+        seen.iter()
+            .filter(|r| r.path().contains("setGateway"))
+            .collect()
+    }
+
+    #[test]
+    fn gateway_sync_dry_run_plans_without_writing() {
+        let (plan, seen) = GwMock::healthy().go("10.20.128.1", false);
+        let plan = plan.unwrap();
+        assert_eq!(
+            (plan.current.as_str(), plan.desired.as_str()),
+            ("10.21.128.1", "10.20.128.1")
+        );
+        assert!(plan.dry_run && !plan.executed && plan.steps.len() == 3);
+        assert!(plan.baseline_problem.is_none());
+        assert!(seen.iter().all(|r| r.method == "GET"));
+    }
+
+    #[test]
+    fn gateway_sync_execute_applies_and_keeps_a_healthy_tunnel() {
+        let (plan, seen) = GwMock::healthy().go("10.20.128.1", true);
+        let plan = plan.unwrap();
+        assert!(plan.executed);
+        let s = sets(&seen);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].body, r#"{"gateway_item":{"gateway":"10.20.128.1"}}"#);
+    }
+
+    #[test]
+    fn gateway_sync_rolls_back_when_the_tunnel_goes_stale() {
+        let mut m = GwMock::healthy();
+        m.shows = vec![SHOW, STALE_SHOW];
+        let (out, seen) = m.go("10.20.128.1", true);
+        assert_rolled_back(out, "no handshake");
+        let s = sets(&seen);
+        assert_eq!(s.len(), 2);
+        assert!(
+            s[1].body.contains("10.21.128.1"),
+            "restores the old address"
+        );
+        let reconfs = seen
+            .iter()
+            .filter(|r| r.path().ends_with("/reconfigure"))
+            .count();
+        assert_eq!(reconfs, 2, "the restore is applied too");
+    }
+
+    #[test]
+    fn gateway_sync_does_not_roll_back_an_already_stale_tunnel() {
+        let mut m = GwMock::healthy();
+        m.shows = vec![STALE_SHOW];
+        let (plan, seen) = m.go("10.20.128.1", true);
+        let plan = plan.unwrap();
+        assert!(plan.baseline_problem.unwrap().contains("no handshake"));
+        assert!(plan.executed);
+        assert_eq!(sets(&seen).len(), 1);
+    }
+
+    #[test]
+    fn gateway_sync_rolls_back_a_gateway_regression_even_with_a_stale_baseline_handshake() {
+        let mut m = GwMock::healthy();
+        m.shows = vec![STALE_SHOW];
+        m.rows = vec![
+            gw_rows(GW_UUID, "Online"),
+            gw_rows(GW_UUID, "Online"),
+            gw_rows(GW_UUID, "Offline"),
+        ];
+        let (out, seen) = m.go("10.20.128.1", true);
+        let cause = assert_rolled_back(out, "status Offline");
+        assert!(
+            !cause.contains("no handshake"),
+            "the stale tunnel is not a regression: {cause}"
+        );
+        assert_eq!(sets(&seen).len(), 2);
+    }
+
+    #[test]
+    fn gateway_sync_rolls_back_when_the_gateway_goes_down_despite_a_fresh_handshake() {
+        let mut m = GwMock::healthy();
+        m.rows = vec![
+            gw_rows(GW_UUID, "Online"),
+            gw_rows(GW_UUID, "Online"),
+            gw_rows(GW_UUID, "Offline"),
+        ];
+        let (out, seen) = m.go("10.20.128.1", true);
+        assert_rolled_back(out, "status Offline");
+        assert_eq!(sets(&seen).len(), 2);
+    }
+
+    #[test]
+    fn gateway_sync_restores_when_reconfigure_fails_after_the_save() {
+        let mut m = GwMock::healthy();
+        m.reconfs = vec![(500, "boom"), (200, r#"{"status":"ok"}"#)];
+        let (out, seen) = m.go("10.20.128.1", true);
+        assert_rolled_back(out, "reconfigure");
+        let s = sets(&seen);
+        assert_eq!(s.len(), 2);
+        assert!(s[1].body.contains("10.21.128.1"));
+    }
+
+    #[test]
+    fn gateway_sync_failed_restore_is_a_distinct_error_with_both_addresses() {
+        let mut m = GwMock::healthy();
+        m.reconfs = vec![(500, "boom")];
+        m.sets = vec![(200, r#"{"result":"saved"}"#), (500, "restore refused")];
+        let err = m.go("10.20.128.1", true).0.unwrap_err();
+        match err {
+            OpnsenseError::RollbackFailed {
+                old, new, cause, ..
+            } => {
+                assert_eq!((old.as_str(), new.as_str()), ("10.21.128.1", "10.20.128.1"));
+                assert!(cause.contains("restore failed"), "{cause}");
+            }
+            other => panic!("expected RollbackFailed, got {other}"),
+        }
+    }
+
+    #[test]
+    fn gateway_sync_refuses_legacy_gateways_and_bad_addresses() {
+        let mut m = GwMock::healthy();
+        m.rows = vec![gw_rows("GW_PIA_VANCOUVER", "Online")];
+        let err = m.go("10.20.128.1", true).0.unwrap_err();
+        assert!(err.to_string().contains("no MVC uuid"), "{err}");
+        let err = GwMock::healthy().go("not-an-ip", true).0.unwrap_err();
+        assert!(matches!(err, OpnsenseError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn gateway_sync_in_sync_is_a_no_op() {
+        let (plan, seen) = GwMock::healthy().go("10.21.128.1", true);
+        assert!(plan.unwrap().in_sync);
+        assert!(seen.iter().all(|r| r.method == "GET"));
     }
 
     #[test]

@@ -269,6 +269,20 @@ pub enum OpnsenseError {
     AliasContent { alias: String, reason: String },
     #[error("PIA port alias discovery: {0}")]
     AliasDiscovery(String),
+    #[error("{what}: change to {attempted} rolled back to {restored}: {cause}")]
+    RolledBack {
+        what: String,
+        restored: String,
+        attempted: String,
+        cause: String,
+    },
+    #[error("{what}: rollback FAILED, left at {new} (was {old}): {cause}")]
+    RollbackFailed {
+        what: String,
+        old: String,
+        new: String,
+        cause: String,
+    },
 }
 
 #[derive(Debug, Clone)]
