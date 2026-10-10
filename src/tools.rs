@@ -733,6 +733,10 @@ pub struct RankArgs {
     #[arg(long, default_value_t = 5)]
     #[serde(default = "default_probe_secs")]
     pub probe_secs: u64,
+    /// Allowed country codes (repeatable, e.g. CA, MX). Omit for any country.
+    #[arg(long = "country")]
+    #[serde(default)]
+    pub countries: Vec<String>,
 }
 
 fn default_probe_secs() -> u64 {
@@ -751,7 +755,9 @@ async fn opnsense_pia_rank(args: RankArgs, ctx: &ToolCtx) -> Result<Vec<crate::r
     let public = plugin_toolkit::api_client::ApiClientBuilder::new()
         .build()
         .map_err(|e| anyhow!("client build: {e}"))?;
-    let regions = crate::pia_servers::fetch(&public, true).await?;
+    let policy = crate::pia_servers::CountryPolicy::new(&args.countries)?;
+    let mut regions = crate::pia_servers::fetch(&public, true).await?;
+    regions.retain(|r| policy.permits(&r.country));
     let th = crate::rank::Thresholds {
         probe_secs: args.probe_secs,
         ..Default::default()
@@ -792,6 +798,11 @@ pub struct OptimizeArgs {
     #[arg(long, default_value_t = 60)]
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
+    /// Allowed country codes (repeatable, e.g. CA, MX). Candidate peers whose
+    /// server is elsewhere, or missing from PIA's list, are left out.
+    #[arg(long = "country")]
+    #[serde(default)]
+    pub countries: Vec<String>,
     /// Seconds to wait after switching before the handshake check that may
     /// revert the switch.
     #[arg(long, default_value_t = 30)]
@@ -837,11 +848,23 @@ async fn opnsense_pia_optimize(
         ..Default::default()
     };
     let hosts = crate::states::parse_hosts(&args.flush.flush_hosts)?;
+    let policy = crate::pia_servers::CountryPolicy::new(&args.countries)?;
+    let allowed = if policy.is_open() {
+        None
+    } else {
+        let public = plugin_toolkit::api_client::ApiClientBuilder::new()
+            .build()
+            .map_err(|e| anyhow!("client build: {e}"))?;
+        policy.allowed_ips(&crate::pia_servers::fetch(&public, false).await?)
+    };
     let mut plan = crate::optimize::optimize(
         &client,
         &cfg,
-        args.instance.as_deref(),
-        &args.peers,
+        crate::optimize::Selection {
+            instance: args.instance.as_deref(),
+            peers: &args.peers,
+            allowed_ips: allowed.as_deref(),
+        },
         &th,
         std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,

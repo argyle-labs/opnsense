@@ -24,6 +24,9 @@ pub struct PiaRegion {
     pub name: String,
     pub port_forward: bool,
     pub offline: bool,
+    /// ISO 3166-1 alpha-2 code as PIA reports it (`CA`, `MX`).
+    #[serde(default)]
+    pub country: String,
     /// WireGuard servers in this region.
     pub wireguard: Vec<PiaServer>,
 }
@@ -43,6 +46,8 @@ struct RawRegion {
     port_forward: bool,
     #[serde(default)]
     offline: bool,
+    #[serde(default)]
+    country: String,
     #[serde(default)]
     servers: RawServers,
 }
@@ -71,6 +76,7 @@ pub fn parse(body: &str, port_forward_only: bool) -> Result<Vec<PiaRegion>, Opns
             name: r.name,
             port_forward: r.port_forward,
             offline: r.offline,
+            country: r.country.to_ascii_uppercase(),
             wireguard: r.servers.wg,
         })
         .collect())
@@ -96,6 +102,55 @@ pub async fn fetch(
         });
     }
     parse(&body, port_forward_only)
+}
+
+/// Countries server selection may use; empty allows every country.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CountryPolicy {
+    pub allow: Vec<String>,
+}
+
+impl CountryPolicy {
+    /// Build from `--country` values: two-letter codes, case-insensitive.
+    pub fn new(codes: &[String]) -> Result<Self, OpnsenseError> {
+        let mut allow = Vec::new();
+        for c in codes {
+            let c = c.trim().to_ascii_uppercase();
+            if c.len() != 2 || !c.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err(OpnsenseError::InvalidArgument(format!(
+                    "{c:?} is not a two-letter country code"
+                )));
+            }
+            if !allow.contains(&c) {
+                allow.push(c);
+            }
+        }
+        Ok(Self { allow })
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.allow.is_empty()
+    }
+
+    /// An unknown (empty) country is refused unless the policy is open.
+    pub fn permits(&self, country: &str) -> bool {
+        self.is_open() || self.allow.iter().any(|a| a.eq_ignore_ascii_case(country))
+    }
+
+    /// WireGuard server IPs in permitted regions; `None` when the policy is
+    /// open (no restriction).
+    pub fn allowed_ips(&self, regions: &[PiaRegion]) -> Option<Vec<String>> {
+        if self.is_open() {
+            return None;
+        }
+        Some(
+            regions
+                .iter()
+                .filter(|r| self.permits(&r.country))
+                .flat_map(|r| r.wireguard.iter().map(|s| s.ip.clone()))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -163,9 +218,9 @@ pub(crate) mod tests {
 
     pub(crate) const LIST: &str = concat!(
         r#"{"groups":{},"regions":["#,
-        r#"{"id":"ca","name":"CA Montreal","port_forward":true,"offline":false,"servers":{"wg":[{"ip":"198.51.100.1","cn":"montreal401"},{"ip":"198.51.100.3","cn":"montreal402"}]}},"#,
-        r#"{"id":"nl_amsterdam","name":"Netherlands","port_forward":true,"offline":false,"servers":{"wg":[{"ip":"198.51.100.2","cn":"amsterdam401"}]}},"#,
-        r#"{"id":"us_east","name":"US East","port_forward":false,"offline":false,"servers":{"wg":[{"ip":"198.51.100.9","cn":"east"}]}},"#,
+        r#"{"id":"ca","name":"CA Montreal","country":"CA","port_forward":true,"offline":false,"servers":{"wg":[{"ip":"198.51.100.1","cn":"montreal401"},{"ip":"198.51.100.3","cn":"montreal402"}]}},"#,
+        r#"{"id":"nl_amsterdam","name":"Netherlands","country":"NL","port_forward":true,"offline":false,"servers":{"wg":[{"ip":"198.51.100.2","cn":"amsterdam401"}]}},"#,
+        r#"{"id":"us_east","name":"US East","country":"US","port_forward":false,"offline":false,"servers":{"wg":[{"ip":"198.51.100.9","cn":"east"}]}},"#,
         r#"{"id":"down","name":"Down","port_forward":true,"offline":true,"servers":{"wg":[{"ip":"198.51.100.8","cn":"x"}]}},"#,
         r#"{"id":"ovpn_only","name":"No WG","port_forward":true,"offline":false,"servers":{"ovpnudp":[{"ip":"198.51.100.7","cn":"y"}]}}"#,
         "]}\n\nc2lnbmF0dXJlLWJsb2Itbm90LWpzb24=\n"
@@ -187,6 +242,21 @@ pub(crate) mod tests {
         let pf = parse(LIST, true).unwrap();
         assert_eq!(pf.len(), 2);
         assert!(pf.iter().all(|r| r.port_forward));
+    }
+
+    #[test]
+    fn country_policy_limits_regions_and_servers() {
+        let all = parse(LIST, false).unwrap();
+        let p = CountryPolicy::new(&["ca".into(), "MX".into(), "ca".into()]).unwrap();
+        assert_eq!(p.allow, ["CA", "MX"]);
+        assert!(p.permits("CA") && !p.permits("US") && !p.permits(""));
+        assert_eq!(
+            p.allowed_ips(&all).unwrap(),
+            ["198.51.100.1", "198.51.100.3"]
+        );
+        assert!(CountryPolicy::default().allowed_ips(&all).is_none());
+        assert!(CountryPolicy::default().permits(""));
+        assert!(CountryPolicy::new(&["USA".into()]).is_err());
     }
 
     #[test]
