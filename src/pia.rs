@@ -775,6 +775,31 @@ pub async fn sync_gateway(
     Ok(plan)
 }
 
+/// Region checks for every enabled peer on the PIA instance.
+pub async fn region_checks(
+    client: &reqwest::Client,
+    cfg: &Config,
+    regions: &[crate::pia_servers::PiaRegion],
+    instance: Option<&str>,
+    expected: Option<&str>,
+) -> Result<Vec<crate::pia_servers::RegionCheck>, OpnsenseError> {
+    let inst =
+        crate::wireguard::health_of(&crate::wireguard::show(client, cfg).await?, instance, 0)?
+            .instance;
+    let active =
+        crate::failover::active_on(&crate::failover::list_peers(client, cfg).await?, &inst);
+    if active.is_empty() {
+        return Err(OpnsenseError::NotFound {
+            kind: "enabled PIA peer",
+            selector: inst,
+        });
+    }
+    Ok(active
+        .iter()
+        .map(|p| crate::pia_servers::region_check(regions, &p.name, &p.serveraddress, expected))
+        .collect())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -960,6 +985,26 @@ pub(crate) mod tests {
             1,
             "fixture gateway monitors its VIP"
         );
+    }
+
+    #[test]
+    fn region_checks_cover_enabled_peers_on_the_instance() {
+        let clients = r#"{"rows":[
+            {"uuid":"a","name":"pia-ca","enabled":"1","serveraddress":"198.51.100.1","servers":"PIA"},
+            {"uuid":"b","name":"pia-nl","enabled":"0","serveraddress":"198.51.100.2","servers":"PIA"},
+            {"uuid":"c","name":"laptop","enabled":"1","serveraddress":"203.0.113.5","servers":"office"}]}"#;
+        let routes: Vec<Route> = vec![
+            ("GET", "/api/wireguard/service/show", 200, SHOW),
+            ("GET", "/api/wireguard/client/searchClient", 200, clients),
+        ];
+        let regions = crate::pia_servers::parse(crate::pia_servers::tests::LIST, false).unwrap();
+        let (out, _) = run(&routes, |c, cfg| async move {
+            region_checks(&c, &cfg, &regions, None, Some("ca")).await
+        });
+        let checks = out.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].peer, "pia-ca");
+        assert!(checks[0].problems.is_empty());
     }
 
     #[test]

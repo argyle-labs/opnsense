@@ -23,6 +23,7 @@
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
 //!   - `opnsense.pia.regions`                   PIA regions + WireGuard servers from PIA's public list
+//!   - `opnsense.pia.region.check`              the live PIA server's region, PF support, expected id
 //!   - `opnsense.pia.rank`                      rank PIA regions by firewall-measured RTT/loss
 //!   - `opnsense.pia.optimize`                  switch to a faster provisioned PIA peer (dry run default)
 //!   - `opnsense.host.varlog`                   /var/log (RAM disk) headroom
@@ -1067,6 +1068,49 @@ async fn opnsense_insight_bloat(
         args.max_addresses,
         crate::host::DEFAULT_WARN_PCT,
         crate::host::DEFAULT_CRIT_PCT,
+    )
+    .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.region.check
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RegionCheckArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// WireGuard instance name or interface. Omit to pick the `*pia*` instance.
+    #[arg(long)]
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// Region id the tunnel should be on (e.g. `ca` for Montreal).
+    #[arg(long)]
+    #[serde(default)]
+    pub expect_region: Option<String>,
+}
+
+/// Map each enabled PIA peer's server to its region in PIA's server list and
+/// check it is online, port-forward capable and (optionally) the expected
+/// region. Read-only.
+#[orca_tool(domain = "opnsense", verb = "pia.region.check", role = "any")]
+async fn opnsense_pia_region_check(
+    args: RegionCheckArgs,
+    _ctx: &ToolCtx,
+) -> Result<Vec<crate::pia_servers::RegionCheck>> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let public = plugin_toolkit::api_client::ApiClientBuilder::new()
+        .build()
+        .map_err(|e| anyhow!("client build: {e}"))?;
+    let regions = crate::pia_servers::fetch(&public, false).await?;
+    Ok(crate::pia::region_checks(
+        &client,
+        &cfg,
+        &regions,
+        args.instance.as_deref(),
+        args.expect_region.as_deref(),
     )
     .await?)
 }
