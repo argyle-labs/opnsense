@@ -21,6 +21,7 @@
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
+//!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
@@ -599,6 +600,53 @@ async fn opnsense_pia_gateway_sync(
         &cfg,
         &sel,
         &args.address,
+        std::time::Duration::from_secs(args.settle_secs.min(600)),
+        args.execute,
+    )
+    .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.failover
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct FailoverArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub tunnel: TunnelStatusArgs,
+    /// Peer names in failover order (repeatable). Omit to use every peer on the
+    /// instance, sorted by name.
+    #[arg(long = "peer")]
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Seconds to wait after switching before reading tunnel health again.
+    #[arg(long, default_value_t = 30)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
+    /// Apply the switch. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// [MUTATES STATE with --execute] When the PIA tunnel has no fresh handshake,
+/// enable the next pre-provisioned peer, disable the current one, and
+/// reconfigure WireGuard. Dry run by default; never switches a healthy tunnel.
+#[orca_tool(domain = "opnsense", verb = "pia.failover", data_mutation = true)]
+async fn opnsense_pia_failover(
+    args: FailoverArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::failover::FailoverPlan> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.tunnel.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::failover::failover(
+        &client,
+        &cfg,
+        args.tunnel.instance.as_deref(),
+        &args.peers,
+        args.tunnel.stale_after_secs,
         std::time::Duration::from_secs(args.settle_secs.min(600)),
         args.execute,
     )
