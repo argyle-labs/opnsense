@@ -17,6 +17,7 @@
 //!   - `opnsense.dhcp.reservation.set`          idempotent upsert of a MAC->IP reservation
 //!   - `opnsense.dhcp.reservation.delete`       delete the reservation for a MAC
 //!   - `opnsense.pia.forwarded_port`            read the PIA forwarded port from its alias
+//!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and only
@@ -570,6 +571,47 @@ async fn opnsense_insight_diagnose(
     let client = cfg.build_client()?;
     let log = crate::insight::LogSource::system_since(unix_now().saturating_sub(args.window_secs));
     Ok(crate::insight::diagnose(&client, &cfg, &log).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.tunnel.status
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct TunnelStatusArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// WireGuard instance name or interface (`wg4`). Omit to pick the single
+    /// instance whose name contains `pia`.
+    #[arg(long)]
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// A peer whose last handshake is older than this is stale.
+    #[arg(long, default_value_t = crate::wireguard::DEFAULT_STALE_AFTER_SECS)]
+    #[serde(default = "default_stale_after")]
+    pub stale_after_secs: u64,
+}
+
+fn default_stale_after() -> u64 {
+    crate::wireguard::DEFAULT_STALE_AFTER_SECS
+}
+
+/// Handshake-age health of the PIA WireGuard tunnel and each of its peers.
+#[orca_tool(domain = "opnsense", verb = "pia.tunnel.status", role = "any")]
+async fn opnsense_pia_tunnel_status(
+    args: TunnelStatusArgs,
+    _ctx: &ToolCtx,
+) -> Result<crate::wireguard::TunnelHealth> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::wireguard::tunnel_health(
+        &client,
+        &cfg,
+        args.instance.as_deref(),
+        args.stale_after_secs,
+    )
+    .await?)
 }
 
 #[cfg(test)]
