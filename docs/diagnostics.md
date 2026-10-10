@@ -9,9 +9,12 @@ auto-rollback** (see the guardian pattern at the end).
 
 Severity: 🔴 breaks traffic/leaks · 🟠 degrades · 🟡 hygiene.
 
-> **Status:** design/roadmap. The plugin is backend-only today and ships
-> `configure`/`status`; the `diagnose`/`repair` checks and remediations below
-> are the intended target, not current behavior.
+> **Status:** implemented over the REST API: `vpn.tunnel.handshake`,
+> `vpn.gateway.vip_drift`, `pf.alias.synced`, `pf.nat.inbound`,
+> `leak.killswitch` (MVC rules only; `skiprulewhengwdown` has no endpoint),
+> `gw.stale` (listed by `opnsense.pia.status`) and `insight.aggregator`, rolled
+> up by `service.status`. Not yet implemented: `vpn.region.correct`,
+> `vpn.monitor.antipattern`, `insight.db_bloat`, `host.varlog_ramdisk`.
 
 ## PIA WireGuard VPN
 
