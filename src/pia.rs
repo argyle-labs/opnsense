@@ -567,7 +567,7 @@ pub struct GatewaySync {
     pub steps: Vec<String>,
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| match i {
@@ -596,7 +596,10 @@ async fn save_gateway_address(
     .map(|_| ())
 }
 
-async fn reconfigure_routes(client: &reqwest::Client, cfg: &Config) -> Result<(), OpnsenseError> {
+pub(crate) async fn reconfigure_routes(
+    client: &reqwest::Client,
+    cfg: &Config,
+) -> Result<(), OpnsenseError> {
     let v = crate::post_json(
         client,
         &cfg.api_url("routing/settings/reconfigure"),
@@ -615,13 +618,13 @@ async fn reconfigure_routes(client: &reqwest::Client, cfg: &Config) -> Result<()
 /// Tunnel and gateway health, judged separately: `Err(reason)` for each part
 /// that is unhealthy or unreadable.
 #[derive(Debug, Clone)]
-struct GateReading {
+pub(crate) struct GateReading {
     tunnel: Result<(), String>,
     gateway: Result<(), String>,
 }
 
 impl GateReading {
-    fn problem(&self) -> Option<String> {
+    pub(crate) fn problem(&self) -> Option<String> {
         let parts: Vec<&String> = [&self.tunnel, &self.gateway]
             .into_iter()
             .filter_map(|r| r.as_ref().err())
@@ -636,7 +639,7 @@ impl GateReading {
     }
 
     /// Parts that were healthy in `before` and are not now.
-    fn regressions_from(&self, before: &GateReading) -> Option<String> {
+    pub(crate) fn regressions_from(&self, before: &GateReading) -> Option<String> {
         let mut out = Vec::new();
         if let (Ok(()), Err(e)) = (&before.tunnel, &self.tunnel) {
             out.push(e.clone());
@@ -648,7 +651,7 @@ impl GateReading {
     }
 }
 
-async fn gateway_gate(
+pub(crate) async fn gateway_gate(
     client: &reqwest::Client,
     cfg: &Config,
     sel: &PiaSelectors,

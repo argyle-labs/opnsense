@@ -21,6 +21,7 @@
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
 //!   - `opnsense.pia.port.acquire`              get the PIA forwarded port + publish it (dry run default)
 //!   - `opnsense.pia.rules.ensure`              create the kill-switch pair + inbound rdr (dry run default)
+//!   - `opnsense.pia.gateways.converge`         disable stale PIA gateways, health-gated (dry run default)
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
@@ -1144,4 +1145,58 @@ async fn opnsense_pia_rules_ensure(
         local_port: args.local_port,
     };
     Ok(crate::rules::ensure(&client, &cfg, &spec, args.execute).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.gateways.converge
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct ConvergeArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub tunnel: TunnelStatusArgs,
+    /// The live PIA gateway. Needed whenever more than one is enabled.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// Seconds to wait after reconfiguring before the health gate.
+    #[arg(long, default_value_t = 30)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
+    /// Apply. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// [MUTATES STATE with --execute] Disable enabled-but-down PIA gateways other
+/// than the live one in one routes reconfigure; re-enable them all if the
+/// live gateway or tunnel regresses. Never deletes. Dry run by default.
+#[orca_tool(
+    domain = "opnsense",
+    verb = "pia.gateways.converge",
+    data_mutation = true
+)]
+async fn opnsense_pia_gateways_converge(
+    args: ConvergeArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::converge::ConvergePlan> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.tunnel.name).await?;
+    let client = cfg.build_client()?;
+    let sel = crate::pia::PiaSelectors {
+        instance: args.tunnel.instance,
+        alias: None,
+        gateway: args.gateway,
+        stale_after_secs: args.tunnel.stale_after_secs,
+    };
+    Ok(crate::converge::converge(
+        &client,
+        &cfg,
+        &sel,
+        std::time::Duration::from_secs(args.settle_secs.min(600)),
+        args.execute,
+    )
+    .await?)
 }
