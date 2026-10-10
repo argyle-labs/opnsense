@@ -20,6 +20,7 @@ pub mod insight;
 #[cfg(test)]
 mod testkit;
 pub mod tools;
+pub mod wireguard;
 
 use plugin_toolkit::clap;
 use plugin_toolkit::reqwest;
