@@ -17,6 +17,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod insight;
+pub mod pia;
 #[cfg(test)]
 mod testkit;
 pub mod tools;
