@@ -22,6 +22,7 @@
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
+//!   - `opnsense.pia.regions`                   PIA regions + WireGuard servers from PIA's public list
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
@@ -651,4 +652,29 @@ async fn opnsense_pia_failover(
         args.execute,
     )
     .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.regions
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct RegionsArgs {
+    /// Include regions without port forwarding.
+    #[arg(long)]
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// List online PIA regions with WireGuard servers (port-forward capable only,
+/// unless `--all`), from PIA's public server list.
+#[orca_tool(domain = "opnsense", verb = "pia.regions", role = "any")]
+async fn opnsense_pia_regions(
+    args: RegionsArgs,
+    _ctx: &ToolCtx,
+) -> Result<Vec<crate::pia_servers::PiaRegion>> {
+    let client = plugin_toolkit::api_client::ApiClientBuilder::new()
+        .build()
+        .map_err(|e| anyhow!("client build: {e}"))?;
+    Ok(crate::pia_servers::fetch(&client, !args.all).await?)
 }
