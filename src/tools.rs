@@ -17,6 +17,7 @@
 //!   - `opnsense.dhcp.reservation.set`          idempotent upsert of a MAC->IP reservation
 //!   - `opnsense.dhcp.reservation.delete`       delete the reservation for a MAC
 //!   - `opnsense.pia.forwarded_port`            read the PIA forwarded port from its alias
+//!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every `set`/`delete` is followed by a `reconfigure` of the owning module so
 //! the change takes effect. Imports flow through `plugin_toolkit::prelude::*`.
@@ -383,4 +384,43 @@ async fn opnsense_pia_forwarded_port(
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
     Ok(crate::pia_forwarded_port(&client, &cfg, args.alias.as_deref()).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.insight.diagnose
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct InsightDiagnoseArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Only crash lines from the last N seconds count as evidence.
+    #[arg(long, default_value_t = 86_400)]
+    #[serde(default = "default_window_secs")]
+    pub window_secs: u64,
+}
+
+fn default_window_secs() -> u64 {
+    86_400
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Detect the Insight aggregator crash loop caused by a corrupt NetFlow
+/// database. Read-only; reports a verdict, the crash lines, and the remedy.
+#[orca_tool(domain = "opnsense", verb = "insight.diagnose", role = "any")]
+async fn opnsense_insight_diagnose(
+    args: InsightDiagnoseArgs,
+    _ctx: &ToolCtx,
+) -> Result<crate::insight::InsightDiagnosis> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let log = crate::insight::LogSource::system_since(unix_now().saturating_sub(args.window_secs));
+    Ok(crate::insight::diagnose(&client, &cfg, &log).await?)
 }
