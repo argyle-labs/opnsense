@@ -15,6 +15,12 @@ OPNsense API.
 > OPNsense; their results are inputs (`--port`, `--address`) and failover
 > switches between peers already registered with PIA. `skiprulewhengwdown`
 > has no endpoint and is reported for manual verification.
+>
+> Server selection by throughput: `pia.regions` lists port-forward regions,
+> `pia.rank` scores them from the firewall (`1000 / rtt_ms * (1 - loss)`
+> via diagnostics ping jobs), and `pia.optimize` switches to a faster
+> provisioned peer after the active one scores below `--switch-ratio`
+> (default 0.5) of the best for `--consecutive` (default 3) rounds.
 
 ## Goal
 

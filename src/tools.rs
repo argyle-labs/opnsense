@@ -24,6 +24,7 @@
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
 //!   - `opnsense.pia.regions`                   PIA regions + WireGuard servers from PIA's public list
 //!   - `opnsense.pia.rank`                      rank PIA regions by firewall-measured RTT/loss
+//!   - `opnsense.pia.optimize`                  switch to a faster provisioned PIA peer (dry run default)
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and only
@@ -866,6 +867,92 @@ async fn opnsense_pia_rank(args: RankArgs, ctx: &ToolCtx) -> Result<Vec<crate::r
         ..Default::default()
     };
     Ok(crate::rank::rank(&client, &cfg, &regions, &args.regions, &th).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.optimize
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct OptimizeArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// WireGuard instance name or interface. Omit to pick the `*pia*` instance.
+    #[arg(long)]
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// Candidate peer names (repeatable). Omit for every peer on the instance.
+    #[arg(long = "peer")]
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Switch when the active server scores below this fraction of the best.
+    #[arg(long, default_value_t = 0.5)]
+    #[serde(default = "default_ratio")]
+    pub switch_ratio: f64,
+    /// Consecutive below-ratio rounds required to switch.
+    #[arg(long, default_value_t = 3)]
+    #[serde(default = "default_consecutive")]
+    pub consecutive: u32,
+    /// Ping window per round, in seconds.
+    #[arg(long, default_value_t = 5)]
+    #[serde(default = "default_probe_secs")]
+    pub probe_secs: u64,
+    /// Pause between rounds, in seconds.
+    #[arg(long, default_value_t = 60)]
+    #[serde(default = "default_interval_secs")]
+    pub interval_secs: u64,
+    /// Seconds to wait after switching before the handshake check that may
+    /// revert the switch.
+    #[arg(long, default_value_t = 30)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
+    /// Apply the switch. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+fn default_ratio() -> f64 {
+    crate::rank::Thresholds::default().switch_ratio
+}
+fn default_consecutive() -> u32 {
+    crate::rank::Thresholds::default().consecutive
+}
+fn default_interval_secs() -> u64 {
+    crate::rank::Thresholds::default().interval_secs
+}
+
+/// [MUTATES STATE with --execute] Probe the active PIA server and the other
+/// provisioned peers from the firewall; switch to the best peer only after the
+/// active one scores below `switch_ratio` of the same best peer for
+/// `consecutive` rounds, and revert if the tunnel is stale afterwards. Dry run
+/// by default.
+#[orca_tool(domain = "opnsense", verb = "pia.optimize", data_mutation = true)]
+async fn opnsense_pia_optimize(
+    args: OptimizeArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::optimize::OptimizePlan> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let th = crate::rank::Thresholds {
+        switch_ratio: args.switch_ratio,
+        consecutive: args.consecutive,
+        probe_secs: args.probe_secs,
+        interval_secs: args.interval_secs,
+        ..Default::default()
+    };
+    Ok(crate::optimize::optimize(
+        &client,
+        &cfg,
+        args.instance.as_deref(),
+        &args.peers,
+        &th,
+        std::time::Duration::from_secs(args.settle_secs.min(600)),
+        args.execute,
+    )
+    .await?)
 }
 
 #[cfg(test)]
