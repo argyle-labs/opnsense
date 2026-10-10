@@ -40,6 +40,10 @@ pub struct OptimizePlan {
     pub executed: bool,
     /// The switch was undone because the tunnel was stale after `settle`.
     pub reverted: bool,
+    /// Peers left out because their server is not in an allowed country
+    /// (or not in PIA's list at all) under `--country`.
+    #[serde(default)]
+    pub excluded_by_policy: Vec<String>,
     pub steps: Vec<String>,
     /// pf states killed for `--flush-host` after the change.
     #[serde(default)]
@@ -58,13 +62,23 @@ fn server_ip(p: &Peer) -> Result<String, OpnsenseError> {
         })
 }
 
+/// Which peers [`optimize`] considers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Selection<'a> {
+    /// WireGuard instance; `None` picks the `*pia*` one.
+    pub instance: Option<&'a str>,
+    /// Candidate peer names in preference order; empty means every peer.
+    pub peers: &'a [String],
+    /// Server IPs the country policy allows; `None` means no policy.
+    pub allowed_ips: Option<&'a [String]>,
+}
+
 /// Evaluate, and with `execute` apply, a throughput-driven switch. `settle` is
 /// the wait between the switch and the handshake check that may revert it.
 pub async fn optimize(
     client: &reqwest::Client,
     cfg: &Config,
-    instance: Option<&str>,
-    preference: &[String],
+    sel: Selection<'_>,
     th: &Thresholds,
     settle: Duration,
     execute: bool,
@@ -77,8 +91,8 @@ pub async fn optimize(
     }
     let rows = show(client, cfg).await?;
     // Only the selected instance name is used; the threshold is irrelevant.
-    let instance = crate::wireguard::health_of(&rows, instance, 0)?.instance;
-    let peers = candidates(list_peers(client, cfg).await?, &instance, preference)?;
+    let instance = crate::wireguard::health_of(&rows, sel.instance, 0)?.instance;
+    let peers = candidates(list_peers(client, cfg).await?, &instance, sel.peers)?;
     let current =
         peers
             .iter()
@@ -88,10 +102,13 @@ pub async fn optimize(
                 kind: "enabled PIA peer",
                 selector: instance.clone(),
             })?;
-    let others: Vec<Peer> = peers
+    let (others, excluded): (Vec<Peer>, Vec<Peer>) = peers
         .into_iter()
         .filter(|p| p.uuid != current.uuid)
-        .collect();
+        .partition(|p| {
+            sel.allowed_ips
+                .is_none_or(|a| server_ip(p).is_ok_and(|ip| a.contains(&ip)))
+        });
     let mut ips = vec![server_ip(&current)?];
     for o in &others {
         ips.push(server_ip(o)?);
@@ -115,6 +132,7 @@ pub async fn optimize(
         reverted: false,
         steps: Vec::new(),
         states_flushed: Vec::new(),
+        excluded_by_policy: excluded.iter().map(|p| p.name.clone()).collect(),
     };
     let mut target: Option<Peer> = None;
     for round in 0..th.consecutive {
@@ -267,6 +285,7 @@ mod tests {
         shows: Vec<&'a str>,
         /// Answers for `setClient/c-ca`, in order (the revert is the second).
         ca_sets: Vec<(u16, &'a str)>,
+        allowed: Option<Vec<String>>,
     }
 
     impl Case<'_> {
@@ -275,6 +294,7 @@ mod tests {
                 rounds,
                 shows: vec![FRESH],
                 ca_sets: vec![(200, r#"{"result":"saved"}"#)],
+                allowed: None,
             }
         }
 
@@ -332,8 +352,20 @@ mod tests {
             ] {
                 routes.push(("POST", p, 200, "{}"));
             }
+            let allowed = self.allowed.clone();
             run(&routes, |c, cfg| async move {
-                optimize(&c, &cfg, None, &[], &th, Duration::ZERO, execute).await
+                optimize(
+                    &c,
+                    &cfg,
+                    Selection {
+                        allowed_ips: allowed.as_deref(),
+                        ..Default::default()
+                    },
+                    &th,
+                    Duration::ZERO,
+                    execute,
+                )
+                .await
             })
         }
     }
@@ -384,6 +416,22 @@ mod tests {
             starts.iter().all(|i| *i < read),
             "all started before the single read"
         );
+    }
+
+    #[test]
+    fn country_policy_leaves_out_peers_outside_it() {
+        // nl is outside the policy; probes cover ca (j1) and se (j2) only.
+        let mut case = Case::new(vec![(Some(100.0), Some(20.0), None)]);
+        case.allowed = Some(vec!["198.51.100.1".into(), "198.51.100.3".into()]);
+        let (p, seen) = case.go(fast(1), false);
+        let p = p.unwrap();
+        assert_eq!(p.excluded_by_policy, ["pia-nl"]);
+        assert_eq!(p.switch_to.as_deref(), Some("pia-se"));
+        let sets = seen
+            .iter()
+            .filter(|s| s.path().ends_with("ping/set"))
+            .count();
+        assert_eq!(sets, 2);
     }
 
     #[test]
