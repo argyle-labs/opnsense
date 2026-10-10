@@ -17,6 +17,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod authz;
+pub mod converge;
 pub mod failover;
 pub mod health;
 pub mod host;
