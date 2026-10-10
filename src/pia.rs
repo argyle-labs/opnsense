@@ -485,6 +485,22 @@ pub(crate) fn monitor_antipatterns_of(gws: &[GatewayInfo]) -> Vec<MonitorIssue> 
 }
 
 /// Enabled PIA gateways other than `checked` whose monitor status reads down.
+/// Enabled PIA gateways, other than `live`, whose name lacks the live
+/// gateway's region word (VANCOUVER in GW_PIA_VANCOUVER).
+pub(crate) fn naming_mismatches(gws: &[GatewayInfo], live: &GatewayInfo) -> Vec<String> {
+    let word = live
+        .name
+        .rsplit('_')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    gws.iter()
+        .filter(|g| !g.disabled && g.name != live.name)
+        .filter(|g| !g.name.to_ascii_lowercase().contains(&word))
+        .map(|g| g.name.clone())
+        .collect()
+}
+
 pub(crate) fn stale_gateways_of(gws: &[GatewayInfo], checked: Option<&str>) -> Vec<String> {
     gws.iter()
         .filter(|g| !g.disabled && Some(g.name.as_str()) != checked)

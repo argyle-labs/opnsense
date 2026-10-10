@@ -23,6 +23,7 @@
 //!   - `opnsense.pia.rules.ensure`              create the kill-switch pair + inbound rdr (dry run default)
 //!   - `opnsense.pia.gateways.converge`         disable stale PIA gateways, health-gated (dry run default)
 //!   - `opnsense.pia.states.flush`               kill pf states for routed hosts (dry run default)
+//!   - `opnsense.pia.guards`                     route-to, tunnel MTU, orphaned gateways, naming
 //!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.pia.gateway.sync`              re-point the PIA gateway at server_vip (dry run default)
 //!   - `opnsense.pia.failover`                  switch to the next PIA peer when stale (dry run default)
@@ -1496,6 +1497,38 @@ async fn opnsense_pia_states_flush(
         plan.results = crate::states::flush(&client, &cfg, &hosts).await;
     }
     Ok(plan)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.guards
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct GuardsArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub tunnel: TunnelStatusArgs,
+    /// The live PIA gateway. Omit to pick the single enabled `*pia*` gateway.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+}
+
+/// Check the PIA routing guards: enabled rules route via the live PIA
+/// gateway (not a stale or missing one), the tunnel MTU is at most 1420, no
+/// PIA gateway points at a missing interface, and names match the live
+/// region. MSS is reported as unverifiable over REST. Read-only.
+#[orca_tool(domain = "opnsense", verb = "pia.guards", role = "any")]
+async fn opnsense_pia_guards(args: GuardsArgs, _ctx: &ToolCtx) -> Result<crate::guards::Guards> {
+    let cfg = resolve_config(&args.tunnel.name).await?;
+    let client = cfg.build_client()?;
+    let sel = crate::pia::PiaSelectors {
+        instance: args.tunnel.instance,
+        alias: None,
+        gateway: args.gateway,
+        stale_after_secs: args.tunnel.stale_after_secs,
+    };
+    Ok(crate::guards::check(&client, &cfg, &sel).await?)
 }
 
 #[cfg(test)]
