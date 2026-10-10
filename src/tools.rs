@@ -19,6 +19,7 @@
 //!   - `opnsense.pia.forwarded_port`            read the PIA forwarded port from its alias
 //!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
 //!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
+//!   - `opnsense.pia.port.sync`                 write the forwarded port to its alias (dry run default)
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and only
@@ -647,6 +648,45 @@ async fn opnsense_pia_status(args: PiaStatusArgs, _ctx: &ToolCtx) -> Result<crat
         stale_after_secs: args.tunnel.stale_after_secs,
     };
     Ok(crate::pia::status(&client, &cfg, &sel).await)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.port.sync
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct PortSyncArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Forwarded-port alias. Omit to discover it.
+    #[arg(long)]
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// The live PIA forwarded port to publish.
+    #[arg(long)]
+    pub port: u16,
+    /// Apply the change. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+}
+
+/// [MUTATES STATE with --execute] Publish the PIA forwarded port to its port
+/// alias and reconfigure aliases (which reloads the filter). Dry run by default.
+#[orca_tool(domain = "opnsense", verb = "pia.port.sync", data_mutation = true)]
+async fn opnsense_pia_port_sync(args: PortSyncArgs, ctx: &ToolCtx) -> Result<crate::pia::PortSync> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::pia::sync_port(
+        &client,
+        &cfg,
+        args.alias.as_deref(),
+        args.port,
+        args.execute,
+    )
+    .await?)
 }
 
 #[cfg(test)]

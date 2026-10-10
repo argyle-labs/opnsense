@@ -368,6 +368,118 @@ pub(crate) fn stale_gateways_of(gws: &[GatewayInfo], checked: Option<&str>) -> V
         .collect()
 }
 
+/// Plan (and, with `execute`, result) of writing the forwarded port to its alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PortSync {
+    pub alias: String,
+    pub uuid: String,
+    /// Entries the alias holds now (may be empty or several).
+    pub current: Vec<String>,
+    pub desired: u16,
+    pub in_sync: bool,
+    pub dry_run: bool,
+    pub executed: bool,
+    /// The API calls that apply the change, in order.
+    pub steps: Vec<String>,
+    /// Set when the alias was saved but applying it failed.
+    pub error: Option<String>,
+}
+
+/// Point the PIA port alias at `port`. Dry run unless `execute`: reports the
+/// current entries and the writes it would make. Writing sets the alias content
+/// and runs `alias/reconfigure`, which also reloads the filter so port-alias
+/// macros in NAT rules pick up the new value.
+pub async fn sync_port(
+    client: &reqwest::Client,
+    cfg: &Config,
+    alias: Option<&str>,
+    port: u16,
+    execute: bool,
+) -> Result<PortSync, OpnsenseError> {
+    if port == 0 {
+        return Err(OpnsenseError::InvalidArgument(
+            "port must be in 1-65535".to_string(),
+        ));
+    }
+    let (alias, uuid) = crate::resolve_pia_alias(client, cfg, alias).await?;
+    let item: Value = get_json(
+        client,
+        &cfg.api_url(&format!("firewall/alias/getItem/{uuid}")),
+    )
+    .await?;
+    let body = item
+        .get("alias")
+        .ok_or_else(|| OpnsenseError::Malformed(format!("alias {alias}: no alias object")))?;
+    let kind = body.get("type").and_then(crate::selected_option);
+    if kind.as_deref() != Some("port") {
+        return Err(OpnsenseError::AliasContent {
+            alias,
+            reason: format!(
+                "is of type {}, expected port; refusing to overwrite",
+                kind.as_deref().unwrap_or("<missing>")
+            ),
+        });
+    }
+    let current = body
+        .get("content")
+        .map(crate::alias_content_entries)
+        .unwrap_or_default();
+    let in_sync = current == [port.to_string()];
+    let steps = if in_sync {
+        Vec::new()
+    } else {
+        vec![
+            format!("POST firewall/alias/setItem/{uuid} content={port}"),
+            "POST firewall/alias/reconfigure".to_string(),
+        ]
+    };
+    let mut plan = PortSync {
+        alias,
+        uuid,
+        current,
+        desired: port,
+        in_sync,
+        dry_run: !execute,
+        executed: false,
+        steps,
+        error: None,
+    };
+    if execute && !in_sync {
+        crate::post_write(
+            client,
+            &cfg.api_url(&format!("firewall/alias/setItem/{}", plan.uuid)),
+            &plugin_toolkit::serde_json::json!({"alias": {"content": port.to_string()}}),
+        )
+        .await?;
+        // The alias is saved; a failed apply is reported on the executed plan.
+        plan.executed = true;
+        if let Err(e) = reconfigure_aliases(client, cfg).await {
+            plan.error = Some(format!("alias saved but not applied: {e}"));
+        }
+    }
+    Ok(plan)
+}
+
+/// `POST /api/firewall/alias/reconfigure`, requiring `status: ok`.
+pub(crate) async fn reconfigure_aliases(
+    client: &reqwest::Client,
+    cfg: &Config,
+) -> Result<(), OpnsenseError> {
+    let v = crate::post_json(
+        client,
+        &cfg.api_url("firewall/alias/reconfigure"),
+        &plugin_toolkit::serde_json::json!({}),
+    )
+    .await?;
+    if field_str(&v, "status") != "ok" {
+        return Err(OpnsenseError::Rejected {
+            result: field_str(&v, "status"),
+            body: v.to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -543,6 +655,87 @@ pub(crate) mod tests {
         let err = choose_gateway(&gws, None).unwrap_err();
         assert!(err.to_string().contains("GW_PIA_A, GW_PIA_B"), "{err}");
         assert_eq!(choose_gateway(&gws, Some("GW_PIA_B")).unwrap().uuid, "b");
+    }
+
+    fn sync(
+        item: &str,
+        port: u16,
+        execute: bool,
+        reconf: &str,
+    ) -> (Result<PortSync, OpnsenseError>, Vec<Seen>) {
+        let routes: Vec<Route> = vec![
+            ("GET", "/getAliasUUID/pia_vancouver_port", 200, UUID),
+            ("GET", "/api/firewall/alias/getItem/1111-2222", 200, item),
+            (
+                "POST",
+                "/api/firewall/alias/setItem/1111-2222",
+                200,
+                r#"{"result":"saved"}"#,
+            ),
+            ("POST", "/api/firewall/alias/reconfigure", 200, reconf),
+        ];
+        run(&routes, |c, cfg| async move {
+            sync_port(&c, &cfg, Some("pia_vancouver_port"), port, execute).await
+        })
+    }
+
+    const OK: &str = r#"{"status":"ok"}"#;
+    const EMPTY_ITEM: &str =
+        r#"{"alias":{"name":"pia_vancouver_port","enabled":"1","type":"port","content":""}}"#;
+
+    #[test]
+    fn port_sync_is_dry_run_by_default() {
+        let (plan, seen) = sync(EMPTY_ITEM, 40000, false, OK);
+        let plan = plan.unwrap();
+        assert!(plan.dry_run && !plan.executed && !plan.in_sync);
+        assert!(
+            plan.current.is_empty(),
+            "an empty alias is syncable, not an error"
+        );
+        assert_eq!(plan.steps.len(), 2);
+        assert!(
+            seen.iter().all(|r| r.method == "GET"),
+            "dry run never writes"
+        );
+    }
+
+    #[test]
+    fn port_sync_execute_writes_then_reconfigures() {
+        let (plan, seen) = sync(PORT_ITEM, 40000, true, OK);
+        let plan = plan.unwrap();
+        assert!(plan.executed && !plan.dry_run);
+        assert_eq!(plan.current, vec!["51234".to_string()]);
+        let writes: Vec<&Seen> = seen.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].url.ends_with("/setItem/1111-2222"));
+        assert_eq!(writes[0].body, r#"{"alias":{"content":"40000"}}"#);
+        assert!(writes[1].url.ends_with("/alias/reconfigure"));
+    }
+
+    #[test]
+    fn port_sync_in_sync_is_a_no_op_even_with_execute() {
+        let (plan, seen) = sync(PORT_ITEM, 51234, true, OK);
+        let plan = plan.unwrap();
+        assert!(plan.in_sync && !plan.executed && plan.steps.is_empty());
+        assert!(seen.iter().all(|r| r.method == "GET"));
+    }
+
+    #[test]
+    fn port_sync_refuses_non_port_alias_and_zero() {
+        let host = r#"{"alias":{"type":"host","content":"10.0.0.1"}}"#;
+        let err = sync(host, 40000, true, OK).0.unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        let err = sync(PORT_ITEM, 0, true, OK).0.unwrap_err();
+        assert!(matches!(err, OpnsenseError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn port_sync_reports_executed_when_apply_fails_after_save() {
+        let plan = sync(PORT_ITEM, 40000, true, r#"{"status":"failed"}"#)
+            .0
+            .unwrap();
+        assert!(plan.executed);
+        assert!(plan.error.unwrap().contains("not applied"));
     }
 
     #[test]

@@ -704,7 +704,7 @@ fn option_selected(opt: &Value) -> bool {
 /// The entries of an alias's `content` field. `getItem` renders it as an option
 /// map keyed by the raw entry (`{"<v>": {"value": "<label>", "selected": 1}}`);
 /// older releases return a newline-separated string.
-fn alias_content_entries(content: &Value) -> Vec<String> {
+pub(crate) fn alias_content_entries(content: &Value) -> Vec<String> {
     match content {
         Value::String(s) => s
             .split(['\n', ','])
@@ -725,7 +725,7 @@ fn alias_content_entries(content: &Value) -> Vec<String> {
 /// The raw value of an option field. In a `getItem` option map the selected
 /// entry's KEY is the raw value (its `value` is the display label); older
 /// releases return the raw string.
-fn selected_option(field: &Value) -> Option<String> {
+pub(crate) fn selected_option(field: &Value) -> Option<String> {
     match field {
         Value::String(s) => Some(s.clone()),
         Value::Object(map) => map
@@ -797,17 +797,14 @@ async fn discover_pia_alias(
     }
 }
 
-/// Read the port held by firewall alias `alias` (discovered when `None`, see
-/// [`discover_pia_alias`]). A named alias is resolved via
-/// `GET /api/firewall/alias/getAliasUUID/<name>`; its content is read via
-/// `GET /api/firewall/alias/getItem/<uuid>`. The alias must be an enabled
-/// `port` alias holding exactly one port in 1–65535. Read-only.
-pub async fn pia_forwarded_port(
+/// Resolve `alias` (validated, via `getAliasUUID`) or discover the PIA port
+/// alias. Returns `(name, uuid)`.
+pub(crate) async fn resolve_pia_alias(
     client: &reqwest::Client,
     cfg: &Config,
     alias: Option<&str>,
-) -> Result<PiaForwardedPort, OpnsenseError> {
-    let (alias, uuid) = match alias {
+) -> Result<(String, String), OpnsenseError> {
+    match alias {
         Some(alias) => {
             validate_alias_name(alias)?;
             let lookup: Value = get_json(
@@ -824,10 +821,23 @@ pub async fn pia_forwarded_port(
                     kind: "firewall alias",
                     selector: alias.to_string(),
                 })?;
-            (alias.to_string(), uuid.to_string())
+            Ok((alias.to_string(), uuid.to_string()))
         }
-        None => discover_pia_alias(client, cfg).await?,
-    };
+        None => discover_pia_alias(client, cfg).await,
+    }
+}
+
+/// Read the port held by firewall alias `alias` (discovered when `None`, see
+/// [`discover_pia_alias`]). A named alias is resolved via
+/// `GET /api/firewall/alias/getAliasUUID/<name>`; its content is read via
+/// `GET /api/firewall/alias/getItem/<uuid>`. The alias must be an enabled
+/// `port` alias holding exactly one port in 1–65535. Read-only.
+pub async fn pia_forwarded_port(
+    client: &reqwest::Client,
+    cfg: &Config,
+    alias: Option<&str>,
+) -> Result<PiaForwardedPort, OpnsenseError> {
+    let (alias, uuid) = resolve_pia_alias(client, cfg, alias).await?;
     let alias_err = |reason: String| OpnsenseError::AliasContent {
         alias: alias.clone(),
         reason,
