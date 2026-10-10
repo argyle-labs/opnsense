@@ -41,6 +41,8 @@ plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main",
 serde     = { version = "1", features = ["derive"] }
 schemars  = { version = "1", features = ["derive"] }
 thiserror = "2"
+# Already linked by plugin-toolkit; `time` backs the settle/probe sleeps.
+tokio     = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
