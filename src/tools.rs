@@ -25,6 +25,7 @@
 //!   - `opnsense.pia.regions`                   PIA regions + WireGuard servers from PIA's public list
 //!   - `opnsense.pia.rank`                      rank PIA regions by firewall-measured RTT/loss
 //!   - `opnsense.pia.optimize`                  switch to a faster provisioned PIA peer (dry run default)
+//!   - `opnsense.host.varlog`                   /var/log (RAM disk) headroom
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!   - `opnsense.insight.repair`                flush the NetFlow databases + restart (dry run default)
 //!
@@ -845,4 +846,42 @@ async fn opnsense_insight_repair(
         unix_now().saturating_sub(args.diagnose.window_secs),
     );
     Ok(crate::insight::repair(&client, &cfg, &log, args.execute, args.force).await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.host.varlog
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct VarLogArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Usage percent that warns.
+    #[arg(long, default_value_t = crate::host::DEFAULT_WARN_PCT)]
+    #[serde(default = "default_warn_pct")]
+    pub warn_pct: u8,
+    /// Usage percent that is critical.
+    #[arg(long, default_value_t = crate::host::DEFAULT_CRIT_PCT)]
+    #[serde(default = "default_crit_pct")]
+    pub crit_pct: u8,
+}
+
+fn default_warn_pct() -> u8 {
+    crate::host::DEFAULT_WARN_PCT
+}
+fn default_crit_pct() -> u8 {
+    crate::host::DEFAULT_CRIT_PCT
+}
+
+/// Headroom of the filesystem holding `/var/log` (a tmpfs with "Use RAM
+/// disks"); a full one breaks logging system-wide. Read-only.
+#[orca_tool(domain = "opnsense", verb = "host.varlog", role = "any")]
+async fn opnsense_host_varlog(
+    args: VarLogArgs,
+    _ctx: &ToolCtx,
+) -> Result<crate::host::VarLogCheck> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::host::varlog(&client, &cfg, args.warn_pct, args.crit_pct).await?)
 }

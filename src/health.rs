@@ -2,6 +2,7 @@
 
 use plugin_toolkit::reqwest;
 
+use crate::host::{DEFAULT_CRIT_PCT, DEFAULT_WARN_PCT, Level, VarLogCheck, varlog};
 use crate::insight::{InsightDiagnosis, InsightVerdict, LogSource, diagnose};
 use crate::pia::{Check, KillSwitchState, PiaSelectors, PiaStatus, status as pia_status};
 use crate::wireguard::{DEFAULT_STALE_AFTER_SECS, tunnel_health};
@@ -16,9 +17,29 @@ pub struct Rollup {
     pub unverified: Vec<String>,
 }
 
-pub(crate) fn summarize(insight: &Check<InsightDiagnosis>, pia: Option<&PiaStatus>) -> Rollup {
+/// Every check result the roll-up summarises.
+pub(crate) struct Inputs {
+    pub insight: Check<InsightDiagnosis>,
+    /// `None` when the box has no PIA WireGuard instance.
+    pub pia: Option<PiaStatus>,
+    pub varlog: Check<VarLogCheck>,
+}
+
+pub(crate) fn summarize(i: &Inputs) -> Rollup {
+    let (insight, pia) = (&i.insight, i.pia.as_ref());
     let mut findings = Vec::new();
     let mut unverified = Vec::new();
+    match &i.varlog {
+        Check::Ok { value } if value.level != Level::Ok => findings.push(format!(
+            "host /var/log {}% full ({:?}){}; {}",
+            value.mount.as_ref().map(|m| m.used_pct).unwrap_or(0),
+            value.level,
+            if value.ram_disk { " on a RAM disk" } else { "" },
+            value.remedy.as_deref().unwrap_or("")
+        )),
+        Check::Error { message } => unverified.push(format!("host /var/log: {message}")),
+        Check::Ok { .. } => {}
+    }
     match insight {
         Check::Ok { value } => match value.verdict {
             InsightVerdict::Corrupt | InsightVerdict::Down => findings.push(format!(
@@ -96,7 +117,14 @@ pub async fn rollup(client: &reqwest::Client, cfg: &Config, log: &LogSource) -> 
             .await,
         ),
     };
-    summarize(&insight, pia.as_ref())
+    let varlog = varlog(client, cfg, DEFAULT_WARN_PCT, DEFAULT_CRIT_PCT)
+        .await
+        .into();
+    summarize(&Inputs {
+        insight,
+        pia,
+        varlog,
+    })
 }
 
 #[cfg(test)]
@@ -115,7 +143,31 @@ mod tests {
             ("GET", "/api/core/service/search", 200, services),
             ("POST", "/api/diagnostics/log/core/system", 200, NO_LOG),
             ("GET", "/api/wireguard/service/show", 200, show),
+            ("GET", "/api/diagnostics/system/systemDisk", 200, OK_DISK),
         ]
+    }
+
+    const OK_DISK: &str =
+        r#"{"devices":[{"device":"tmpfs","type":"tmpfs","mountpoint":"/var/log","used_pct":20}]}"#;
+
+    #[test]
+    fn a_full_varlog_ram_disk_is_a_finding() {
+        let mut routes = base(NO_WG, RUNNING);
+        routes.insert(
+            0,
+            (
+                "GET",
+                "/api/diagnostics/system/systemDisk",
+                200,
+                crate::host::tests::DISK,
+            ),
+        );
+        let r = go(&routes);
+        assert!(!r.healthy);
+        assert!(
+            r.findings[0].starts_with("host /var/log 97% full (Critical) on a RAM disk"),
+            "{r:?}"
+        );
     }
 
     fn go(routes: &[Route<'_>]) -> Rollup {
