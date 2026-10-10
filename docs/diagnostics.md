@@ -105,10 +105,23 @@ Severity: 🔴 breaks traffic/leaks · 🟠 degrades · 🟡 hygiene.
   the `flowd_aggregate` row of `core/service/search`, and
   `flowd aggregate died` lines in the `core/system` log.
 - **Repair verb:** `opnsense.insight.repair` (dry run unless `--execute`; only
-  on a `corrupt` verdict unless `--force`) — `POST diagnostics/netflow/reset`
-  (configd `netflow flush`: stop, delete `/var/netflow/*.sqlite` +
-  `flowd.log*`, start) then `POST core/service/restart/flowd_aggregate`.
-  Insight history is lost; the databases are rebuilt empty.
+  on a `corrupt` verdict unless `--force`; never when disabled).
+  - `--mode restart` (default): `POST core/service/restart/flowd_aggregate`.
+    On start `flowd_aggregate.py` runs `check_and_repair` on every
+    `/var/netflow/*.sqlite`: `PRAGMA integrity_check`, malformed databases
+    rebuilt in place from `.dump`, unreadable files renamed to
+    `<file>.<timestamp>.bck` (the quarantine). Its `sqlite3 repair ...` /
+    `... renamed to ...` syslog lines are read back as per-database results.
+  - `--mode flush`: `POST diagnostics/netflow/reset` (configd `netflow flush`:
+    delete every `*.sqlite` + `flowd.log*`) then restart; all history is lost.
+  - Not possible over REST, and why: pruning `.bck` quarantines (no endpoint
+    deletes individual files; `netflow flush` only removes `*.sqlite`);
+    inspecting or removing the pidfile (no file endpoint; the rc.d restart's
+    `check_pidfile` already ignores a pidfile whose process is gone); listing
+    databases that passed the check (no endpoint lists `/var/netflow`); the
+    forced `flowd_aggregate.py --repair` (configd `netflow aggregate repair`
+    has no API controller and no `description:`, so it cannot be scheduled
+    through the cron API either).
 - **Detect:** `pgrep -f flowd_aggregate.py`; stale `/var/run/flowd_aggregate*.pid`;
   log signature `sqlite3.DatabaseError: database disk image is malformed`.
 - **Symptom:** crash loop; Insight/Reporting stops updating.

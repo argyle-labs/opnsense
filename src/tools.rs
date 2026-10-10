@@ -968,6 +968,15 @@ pub struct InsightRepairArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub diagnose: InsightDiagnoseArgs,
+    /// `restart` (default): targeted per-database check and repair by the
+    /// aggregator's startup; `flush`: delete every NetFlow database.
+    #[arg(long, value_enum, default_value_t = crate::insight::RepairMode::Restart)]
+    #[serde(default)]
+    pub mode: crate::insight::RepairMode,
+    /// Seconds to wait after the restart before reading its results.
+    #[arg(long, default_value_t = 30)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
     /// Apply the repair. Without it the verb only reports the plan.
     #[arg(long)]
     #[serde(default)]
@@ -978,8 +987,10 @@ pub struct InsightRepairArgs {
     pub force: bool,
 }
 
-/// [MUTATES STATE with --execute] Repair a corrupt Insight database: flush the
-/// NetFlow databases (all Insight history is lost) and restart the aggregator.
+/// [MUTATES STATE with --execute] Repair a corrupt Insight database. Default
+/// `--mode restart` restarts the aggregator, whose startup integrity check
+/// rebuilds malformed databases and quarantines unreadable ones, and reports
+/// what it did per database; `--mode flush` deletes all Insight history.
 /// Dry run by default; acts only on a `corrupt` diagnosis unless `--force`.
 #[orca_tool(domain = "opnsense", verb = "insight.repair", data_mutation = true)]
 async fn opnsense_insight_repair(
@@ -992,7 +1003,16 @@ async fn opnsense_insight_repair(
     let log = crate::insight::LogSource::system_since(
         unix_now().saturating_sub(args.diagnose.window_secs),
     );
-    Ok(crate::insight::repair(&client, &cfg, &log, args.execute, args.force).await?)
+    Ok(crate::insight::repair(
+        &client,
+        &cfg,
+        &log,
+        args.mode,
+        std::time::Duration::from_secs(args.settle_secs.min(600)),
+        args.execute,
+        args.force,
+    )
+    .await?)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
