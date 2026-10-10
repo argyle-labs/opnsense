@@ -137,7 +137,23 @@ pub struct PiaStatus {
     /// `unknown` kill switch does not fail this but is listed in `unverified`.
     pub healthy: bool,
     pub unverified: Vec<String>,
+    /// Endpoint IP of the tunnel's freshest peer (the connected PIA server).
+    pub server_ip: Option<String>,
+    /// Some enabled destination-NAT rule carries the forwarded port.
+    pub rdr_present: bool,
+    /// Alias port equals the live PIA port; `None` unless a live port was given
+    /// (it comes from PIA's port-forward API, see `pia.port.acquire`).
+    pub alias_matches_live: Option<bool>,
+    /// `/var/log` headroom (a full RAM disk breaks logging and the scripts).
+    pub varlog: Check<crate::host::VarLogCheck>,
+    /// The plugin keeps no state between calls, so there is no record of the
+    /// last remediation; this field says so instead of guessing.
+    pub last_remediation: String,
 }
+
+/// Fixed text for [`PiaStatus::last_remediation`].
+pub const LAST_REMEDIATION_UNTRACKED: &str =
+    "not tracked: the plugin is stateless; see the orca job/audit log of the verb that ran";
 
 /// Selectors for [`status`]; `None` means discover.
 #[derive(Debug, Clone, Default)]
@@ -312,6 +328,16 @@ pub async fn inbound_forwards(
 
 /// Read-only end-to-end PIA status. Each section fails independently.
 pub async fn status(client: &reqwest::Client, cfg: &Config, sel: &PiaSelectors) -> PiaStatus {
+    status_live(client, cfg, sel, None).await
+}
+
+/// [`status`], also comparing the alias with `live_port` when given.
+pub async fn status_live(
+    client: &reqwest::Client,
+    cfg: &Config,
+    sel: &PiaSelectors,
+    live_port: Option<u16>,
+) -> PiaStatus {
     let tunnel: Check<TunnelHealth> =
         tunnel_health(client, cfg, sel.instance.as_deref(), sel.stale_after_secs)
             .await
@@ -355,7 +381,38 @@ pub async fn status(client: &reqwest::Client, cfg: &Config, sel: &PiaSelectors) 
         && inbound_forwards
             .ok()
             .is_some_and(|f| f.iter().any(|r| r.matches_forwarded_port));
+    let server_ip = tunnel.ok().and_then(|t| {
+        let mut peers: Vec<&crate::wireguard::PeerHealth> =
+            t.peers.iter().filter(|p| p.endpoint.is_some()).collect();
+        peers.sort_by_key(|p| p.handshake_age_secs.unwrap_or(u64::MAX));
+        peers.first().and_then(|p| {
+            let ep = p.endpoint.as_deref()?;
+            Some(
+                ep.rsplit_once(':')
+                    .map(|(h, _)| h.trim_matches(['[', ']']))
+                    .unwrap_or(ep)
+                    .to_string(),
+            )
+        })
+    });
+    let rdr_present = inbound_forwards
+        .ok()
+        .is_some_and(|f| f.iter().any(|r| r.matches_forwarded_port));
+    let alias_matches_live = live_port.map(|lp| forwarded_port.ok().is_some_and(|p| p.port == lp));
+    let varlog = crate::host::varlog(
+        client,
+        cfg,
+        crate::host::DEFAULT_WARN_PCT,
+        crate::host::DEFAULT_CRIT_PCT,
+    )
+    .await
+    .into();
     PiaStatus {
+        server_ip,
+        rdr_present,
+        alias_matches_live,
+        varlog,
+        last_remediation: LAST_REMEDIATION_UNTRACKED.to_string(),
         tunnel,
         forwarded_port,
         gateways,
@@ -829,6 +886,9 @@ pub(crate) mod tests {
     pub(crate) const PORT_ITEM: &str =
         r#"{"alias":{"name":"pia_vancouver_port","enabled":"1","type":"port","content":"51234"}}"#;
 
+    const OK_DISK: &str =
+        r#"{"devices":[{"device":"tmpfs","type":"tmpfs","mountpoint":"/var/log","used_pct":20}]}"#;
+
     pub(crate) fn status_routes<'a>(rules: &'a str) -> Vec<Route<'a>> {
         vec![
             ("GET", "/api/wireguard/service/show", 200, SHOW),
@@ -842,6 +902,7 @@ pub(crate) mod tests {
             ("GET", "/api/routing/settings/searchGateway", 200, GATEWAYS),
             ("GET", "/api/firewall/filter/searchRule", 200, rules),
             ("GET", "/api/firewall/d_nat/searchRule", 200, DNAT),
+            ("GET", "/api/diagnostics/system/systemDisk", 200, OK_DISK),
         ]
     }
 
@@ -923,6 +984,21 @@ pub(crate) mod tests {
         assert!(matches!(s.tunnel, Check::Error { .. }));
         assert_eq!(s.kill_switch.ok().unwrap().state, KillSwitchState::Present);
         assert!(!s.healthy);
+    }
+
+    #[test]
+    fn status_reports_server_rdr_live_port_and_varlog() {
+        let (s, _) = run_status(&status_routes(RULES));
+        assert_eq!(s.server_ip.as_deref(), Some("203.0.113.10"));
+        assert!(s.rdr_present);
+        assert_eq!(s.alias_matches_live, None, "no live port given");
+        assert_eq!(s.varlog.ok().unwrap().level, crate::host::Level::Ok);
+        assert!(s.last_remediation.starts_with("not tracked"));
+        let routes = status_routes(RULES);
+        let (s, _) = run(&routes, |c, cfg| async move {
+            status_live(&c, &cfg, &sel(), Some(40000)).await
+        });
+        assert_eq!(s.alias_matches_live, Some(false), "alias holds 51234");
     }
 
     #[test]

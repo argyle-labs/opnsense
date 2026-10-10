@@ -645,6 +645,11 @@ pub struct PiaStatusArgs {
     #[arg(long)]
     #[serde(default)]
     pub gateway: Option<String>,
+    /// The live PIA forwarded port (from `pia.port.acquire`), to compare with
+    /// the alias.
+    #[arg(long)]
+    #[serde(default)]
+    pub live_port: Option<u16>,
 }
 
 /// End-to-end PIA VPN status: tunnel handshake, forwarded-port alias, PIA
@@ -659,7 +664,7 @@ async fn opnsense_pia_status(args: PiaStatusArgs, _ctx: &ToolCtx) -> Result<crat
         gateway: args.gateway,
         stale_after_secs: args.tunnel.stale_after_secs,
     };
-    Ok(crate::pia::status(&client, &cfg, &sel).await)
+    Ok(crate::pia::status_live(&client, &cfg, &sel, args.live_port).await)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
