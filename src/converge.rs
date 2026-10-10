@@ -11,8 +11,8 @@ use plugin_toolkit::serde_json::json;
 use serde::{Deserialize, Serialize};
 
 use crate::pia::{
-    PiaSelectors, choose_gateway, gateway_gate, is_uuid, pia_gateways, reconfigure_routes,
-    stale_gateways_of,
+    PiaSelectors, choose_gateway, gateway_gate, is_uuid, naming_mismatches, pia_gateways,
+    reconfigure_routes, stale_gateways_of,
 };
 use crate::{Config, OpnsenseError, post_write};
 
@@ -61,19 +61,7 @@ pub async fn converge(
         .iter()
         .filter(|g| stale.contains(&g.name))
         .partition(|g| is_uuid(&g.uuid));
-    // The live gateway's region word, e.g. VANCOUVER in GW_PIA_VANCOUVER.
-    let region_word = live
-        .name
-        .rsplit('_')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let naming = gws
-        .iter()
-        .filter(|g| !g.disabled && g.name != live.name)
-        .filter(|g| !g.name.to_ascii_lowercase().contains(&region_word))
-        .map(|g| g.name.clone())
-        .collect();
+    let naming = naming_mismatches(&gws, &live);
     let mut plan = ConvergePlan {
         live: live.name.clone(),
         disable: disable.iter().map(|g| g.name.clone()).collect(),
