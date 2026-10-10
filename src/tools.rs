@@ -26,6 +26,7 @@
 //!   - `opnsense.pia.rank`                      rank PIA regions by firewall-measured RTT/loss
 //!   - `opnsense.pia.optimize`                  switch to a faster provisioned PIA peer (dry run default)
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
+//!   - `opnsense.insight.repair`                flush the NetFlow databases + restart (dry run default)
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and only
 //! writes with `--execute`; without it the verb returns the plan. A `set` or
@@ -953,6 +954,42 @@ async fn opnsense_pia_optimize(
         args.execute,
     )
     .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.insight.repair
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct InsightRepairArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub diagnose: InsightDiagnoseArgs,
+    /// Apply the repair. Without it the verb only reports the plan.
+    #[arg(long)]
+    #[serde(default)]
+    pub execute: bool,
+    /// Repair even when the diagnosis is not `corrupt`.
+    #[arg(long)]
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// [MUTATES STATE with --execute] Repair a corrupt Insight database: flush the
+/// NetFlow databases (all Insight history is lost) and restart the aggregator.
+/// Dry run by default; acts only on a `corrupt` diagnosis unless `--force`.
+#[orca_tool(domain = "opnsense", verb = "insight.repair", data_mutation = true)]
+async fn opnsense_insight_repair(
+    args: InsightRepairArgs,
+    ctx: &ToolCtx,
+) -> Result<crate::insight::InsightRepair> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.diagnose.name).await?;
+    let client = cfg.build_client()?;
+    let log = crate::insight::LogSource::system_since(
+        unix_now().saturating_sub(args.diagnose.window_secs),
+    );
+    Ok(crate::insight::repair(&client, &cfg, &log, args.execute, args.force).await?)
 }
 
 #[cfg(test)]

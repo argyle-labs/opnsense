@@ -164,6 +164,99 @@ pub async fn diagnose(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InsightRepair {
+    pub diagnosis: InsightDiagnosis,
+    /// False when the verdict is `disabled`, or not `corrupt` without `force`.
+    pub warranted: bool,
+    pub dry_run: bool,
+    pub executed: bool,
+    /// Aggregator state read back after the repair.
+    pub running_after: Option<bool>,
+    pub steps: Vec<String>,
+    /// Set when a step failed after the databases were already flushed.
+    pub error: Option<String>,
+}
+
+/// Repair a corrupt Insight database. Dry run unless `execute`; without
+/// `force` it only acts on a `corrupt` verdict.
+///
+/// `diagnostics/netflow/reset` runs configd `netflow flush`: stop flowd and
+/// the aggregator, delete `/var/netflow/*.sqlite` and `flowd.log*`, start
+/// both. The aggregator is then restarted through the service API so its
+/// pidfile is rewritten. All collected Insight history is lost.
+pub async fn repair(
+    client: &reqwest::Client,
+    cfg: &Config,
+    log: &LogSource,
+    execute: bool,
+    force: bool,
+) -> Result<InsightRepair, OpnsenseError> {
+    let diagnosis = diagnose(client, cfg, log).await?;
+    // Without local collection there is no aggregator to restart.
+    let warranted = diagnosis.verdict != InsightVerdict::Disabled
+        && (force || diagnosis.verdict == InsightVerdict::Corrupt);
+    let mut out = InsightRepair {
+        diagnosis,
+        warranted,
+        dry_run: !execute,
+        executed: false,
+        running_after: None,
+        error: None,
+        steps: if warranted {
+            vec![
+                "POST diagnostics/netflow/reset (flush NetFlow databases; Insight history is lost)"
+                    .to_string(),
+                format!("POST core/service/restart/{AGGREGATOR_SERVICE}"),
+            ]
+        } else {
+            Vec::new()
+        },
+    };
+    if !execute || !warranted {
+        return Ok(out);
+    }
+    let reset = post_json(
+        client,
+        &cfg.api_url("diagnostics/netflow/reset"),
+        &json!({}),
+    )
+    .await?;
+    let status = reset.get("status").and_then(Value::as_str).unwrap_or("");
+    if status.is_empty() || status == "failed" {
+        return Err(OpnsenseError::Rejected {
+            result: status.to_string(),
+            body: reset.to_string(),
+        });
+    }
+    // The flush is done: from here the plan is reported as executed, with any
+    // later failure attached rather than returned as a bare error.
+    out.executed = true;
+    let restart = post_json(
+        client,
+        &cfg.api_url(&format!("core/service/restart/{AGGREGATOR_SERVICE}")),
+        &json!({}),
+    )
+    .await;
+    match restart {
+        Ok(v) if v.get("result").and_then(Value::as_str) == Some("ok") => {}
+        Ok(v) => out.error = Some(format!("aggregator restart rejected: {v}")),
+        Err(e) => out.error = Some(format!("aggregator restart: {e}")),
+    }
+    match get_json::<SearchResult<ServiceRow>>(client, &cfg.api_url("core/service/search")).await {
+        Ok(services) => {
+            out.running_after = services
+                .rows
+                .iter()
+                .find(|r| r.name == AGGREGATOR_SERVICE)
+                .map(|r| truthy(&r.running));
+        }
+        Err(e) if out.error.is_none() => out.error = Some(format!("read-back: {e}")),
+        Err(_) => {}
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +350,127 @@ mod tests {
         );
         assert!(search.body.contains(r#""rowCount":50"#), "{}", search.body);
         assert!(seen[..2].iter().all(|s| s.method == "GET"));
+    }
+
+    fn repair_run(
+        log: &str,
+        reset: &str,
+        execute: bool,
+        force: bool,
+    ) -> (Result<InsightRepair, OpnsenseError>, Vec<Seen>) {
+        let routes: Vec<Route> = vec![
+            ("GET", "/api/diagnostics/netflow/isEnabled", 200, ENABLED),
+            ("GET", "/api/core/service/search", 200, STOPPED),
+            ("GET", "/api/core/service/search", 200, RUNNING),
+            ("POST", "/api/diagnostics/log/core/system", 200, log),
+            ("POST", "/api/diagnostics/netflow/reset", 200, reset),
+            (
+                "POST",
+                "/api/core/service/restart/flowd_aggregate",
+                200,
+                r#"{"result":"ok"}"#,
+            ),
+        ];
+        run(&routes, |c, cfg| async move {
+            repair(&c, &cfg, &LogSource::system_since(0), execute, force).await
+        })
+    }
+
+    const FLUSHED: &str = r#"{"status":"flush all local netflow data\n"}"#;
+
+    #[test]
+    fn repair_is_dry_run_by_default() {
+        let (r, seen) = repair_run(MALFORMED, FLUSHED, false, false);
+        let r = r.unwrap();
+        assert!(r.warranted && r.dry_run && !r.executed);
+        assert_eq!(r.steps.len(), 2);
+        assert!(
+            !seen
+                .iter()
+                .any(|s| s.path().contains("reset") || s.path().contains("restart"))
+        );
+    }
+
+    #[test]
+    fn repair_execute_flushes_then_restarts_and_reads_back() {
+        let (r, seen) = repair_run(MALFORMED, FLUSHED, true, false);
+        let r = r.unwrap();
+        assert!(r.executed);
+        assert_eq!(r.running_after, Some(true));
+        let posts: Vec<&str> = seen
+            .iter()
+            .filter(|s| s.method == "POST" && !s.path().contains("/log/"))
+            .map(|s| s.path())
+            .collect();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0].ends_with("/diagnostics/netflow/reset"));
+        assert!(posts[1].ends_with("/core/service/restart/flowd_aggregate"));
+    }
+
+    #[test]
+    fn repair_refuses_without_corruption_unless_forced() {
+        let (r, seen) = repair_run(NO_LOG, FLUSHED, true, false);
+        let r = r.unwrap();
+        assert!(!r.warranted && !r.executed && r.steps.is_empty());
+        assert_eq!(r.diagnosis.verdict, InsightVerdict::Down);
+        assert!(!seen.iter().any(|s| s.path().contains("reset")));
+        let (r, _) = repair_run(NO_LOG, FLUSHED, true, true);
+        assert!(r.unwrap().executed);
+    }
+
+    #[test]
+    fn repair_surfaces_a_failed_flush() {
+        let (r, seen) = repair_run(MALFORMED, r#"{"status":"failed"}"#, true, false);
+        assert!(matches!(r, Err(OpnsenseError::Rejected { .. })));
+        assert!(!seen.iter().any(|s| s.path().contains("restart")));
+    }
+
+    #[test]
+    fn repair_refuses_disabled_even_with_force() {
+        let routes: Vec<Route> = vec![
+            (
+                "GET",
+                "/api/diagnostics/netflow/isEnabled",
+                200,
+                r#"{"netflow":1,"local":0}"#,
+            ),
+            ("GET", "/api/core/service/search", 200, r#"{"rows":[]}"#),
+            ("POST", "/api/diagnostics/log/core/system", 200, MALFORMED),
+        ];
+        let (r, seen) = run(&routes, |c, cfg| async move {
+            repair(&c, &cfg, &LogSource::system_since(0), true, true).await
+        });
+        let r = r.unwrap();
+        assert!(!r.warranted && !r.executed);
+        assert!(!seen.iter().any(|s| s.path().contains("reset")));
+    }
+
+    #[test]
+    fn restart_failure_after_flush_reports_executed_with_error() {
+        let routes: Vec<Route> = vec![
+            ("GET", "/api/diagnostics/netflow/isEnabled", 200, ENABLED),
+            ("GET", "/api/core/service/search", 200, STOPPED),
+            ("POST", "/api/diagnostics/log/core/system", 200, MALFORMED),
+            (
+                "POST",
+                "/api/diagnostics/netflow/reset",
+                200,
+                r#"{"status":"flushed"}"#,
+            ),
+            (
+                "POST",
+                "/api/core/service/restart/flowd_aggregate",
+                500,
+                "boom",
+            ),
+        ];
+        let (r, _) = run(&routes, |c, cfg| async move {
+            repair(&c, &cfg, &LogSource::system_since(0), true, false).await
+        });
+        let r = r.unwrap();
+        assert!(r.executed);
+        assert!(r.error.as_deref().unwrap().contains("restart"), "{r:?}");
+        assert_eq!(r.running_after, Some(false));
     }
 
     #[test]
