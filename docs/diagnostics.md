@@ -91,6 +91,10 @@ Severity: 🔴 breaks traffic/leaks · 🟠 degrades · 🟡 hygiene.
 ## NetFlow / Insight (reporting)
 
 ### insight.aggregator 🟠
+- **Verb:** `opnsense.insight.diagnose` (read-only) — verdict
+  `disabled`/`healthy`/`down`/`corrupt` from `diagnostics/netflow/isEnabled`,
+  the `flowd_aggregate` row of `core/service/search`, and
+  `flowd aggregate died` lines in the `core/system` log.
 - **Detect:** `pgrep -f flowd_aggregate.py`; stale `/var/run/flowd_aggregate*.pid`;
   log signature `sqlite3.DatabaseError: database disk image is malformed`.
 - **Symptom:** crash loop; Insight/Reporting stops updating.

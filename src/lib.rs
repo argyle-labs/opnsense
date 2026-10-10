@@ -17,7 +17,10 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod authz;
+pub mod insight;
 pub mod plan;
+#[cfg(test)]
+mod testkit;
 pub mod tools;
 
 use plugin_toolkit::clap;
@@ -230,9 +233,9 @@ pub struct PiaForwardedPort {
 
 /// OPNsense's bootgrid search envelope: `{ "rows": [...], "total": n, ... }`.
 #[derive(Debug, Deserialize)]
-struct SearchResult<T> {
+pub(crate) struct SearchResult<T> {
     #[serde(default = "Vec::new")]
-    rows: Vec<T>,
+    pub(crate) rows: Vec<T>,
 }
 
 /// OPNsense's write-endpoint response: `{ "result": "saved", "uuid": "..." }`.
@@ -315,7 +318,7 @@ impl Config {
     }
 
     /// Join an `<module>/<controller>/<command>` route onto the `/api` root.
-    fn api_url(&self, path: &str) -> String {
+    pub(crate) fn api_url(&self, path: &str) -> String {
         format!(
             "{}/api/{}",
             self.base_url.trim_end_matches('/'),
@@ -331,7 +334,7 @@ fn transport(e: impl std::fmt::Display) -> OpnsenseError {
 // ── generic request helpers ──────────────────────────────────────────────────
 
 /// `GET <url>` -> deserialize the JSON body into `T`.
-async fn get_json<T: DeserializeOwned>(
+pub(crate) async fn get_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<T, OpnsenseError> {
@@ -348,7 +351,7 @@ async fn get_json<T: DeserializeOwned>(
 }
 
 /// `POST <url>` with a JSON body -> parsed `Value` on a 2xx (or an `Api` error).
-async fn post_json(
+pub(crate) async fn post_json(
     client: &reqwest::Client,
     url: &str,
     body: &Value,
@@ -372,7 +375,7 @@ async fn post_json(
 
 /// POST a settings write and require OPNsense's `result: "saved"` acknowledgement,
 /// returning the new/updated row UUID when the API reports one.
-async fn post_write(
+pub(crate) async fn post_write(
     client: &reqwest::Client,
     url: &str,
     body: &Value,
@@ -683,7 +686,7 @@ pub fn validate_alias_name(name: &str) -> Result<(), OpnsenseError> {
 }
 
 /// OPNsense booleans arrive as `"1"`, `1`, or `true` depending on the endpoint.
-fn truthy(v: &Value) -> bool {
+pub(crate) fn truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_u64() == Some(1),
@@ -900,6 +903,19 @@ pub async fn status(client: &reqwest::Client, cfg: &Config) -> Result<ServiceSta
     get_json(client, &url).await
 }
 
+/// Percent-encode a query-string value (RFC 3986 unreserved set passes through).
+pub(crate) fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Standard-alphabet base64 for the Basic auth header. Hand-rolled to keep the
 /// dependency set minimal (Basic auth is the only base64 use in the plugin).
 fn base64_encode(input: &[u8]) -> String {
@@ -965,6 +981,11 @@ mod tests {
             cfg.api_url("/kea/service/reconfigure"),
             "https://host/api/kea/service/reconfigure"
         );
+    }
+
+    #[test]
+    fn query_escape_encodes_reserved_bytes() {
+        assert_eq!(query_escape("a b&c=d/é~"), "a%20b%26c%3Dd%2F%C3%A9~");
     }
 
     #[test]
