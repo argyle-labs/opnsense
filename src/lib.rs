@@ -18,6 +18,7 @@
 
 pub mod authz;
 pub mod insight;
+pub mod pia;
 pub mod plan;
 #[cfg(test)]
 mod testkit;

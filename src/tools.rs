@@ -18,6 +18,7 @@
 //!   - `opnsense.dhcp.reservation.delete`       delete the reservation for a MAC
 //!   - `opnsense.pia.forwarded_port`            read the PIA forwarded port from its alias
 //!   - `opnsense.pia.tunnel.status`             WireGuard handshake-age health of the PIA tunnel
+//!   - `opnsense.pia.status`                    tunnel, port alias, gateways, kill switch, inbound NAT
 //!   - `opnsense.insight.diagnose`              detect a corrupt Insight/NetFlow database
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and only
@@ -612,6 +613,40 @@ async fn opnsense_pia_tunnel_status(
         args.stale_after_secs,
     )
     .await?)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// opnsense.pia.status
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct PiaStatusArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub tunnel: TunnelStatusArgs,
+    /// Forwarded-port alias. Omit to discover it.
+    #[arg(long)]
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// PIA gateway name. Omit to pick the single enabled gateway named `*pia*`.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+}
+
+/// End-to-end PIA VPN status: tunnel handshake, forwarded-port alias, PIA
+/// gateways, kill-switch rule pair and inbound port-forward. Read-only.
+#[orca_tool(domain = "opnsense", verb = "pia.status", role = "any")]
+async fn opnsense_pia_status(args: PiaStatusArgs, _ctx: &ToolCtx) -> Result<crate::pia::PiaStatus> {
+    let cfg = resolve_config(&args.tunnel.name).await?;
+    let client = cfg.build_client()?;
+    let sel = crate::pia::PiaSelectors {
+        instance: args.tunnel.instance,
+        alias: args.alias,
+        gateway: args.gateway,
+        stale_after_secs: args.tunnel.stale_after_secs,
+    };
+    Ok(crate::pia::status(&client, &cfg, &sel).await)
 }
 
 #[cfg(test)]
