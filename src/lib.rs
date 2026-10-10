@@ -23,6 +23,7 @@ pub mod host;
 pub mod insight;
 pub mod optimize;
 pub mod pia;
+pub mod pia_pf;
 pub mod pia_servers;
 pub mod plan;
 pub mod probe;
@@ -980,7 +981,7 @@ pub(crate) fn query_escape(s: &str) -> String {
 
 /// Standard-alphabet base64 for the Basic auth header. Hand-rolled to keep the
 /// dependency set minimal (Basic auth is the only base64 use in the plugin).
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
