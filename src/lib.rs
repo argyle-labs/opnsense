@@ -18,6 +18,7 @@
 
 pub mod authz;
 pub mod failover;
+pub mod health;
 pub mod insight;
 pub mod optimize;
 pub mod pia;
@@ -117,13 +118,39 @@ impl ServiceBackend for OpnsenseBackend {
         Box::pin(async move { Err(ServiceError::unimplemented("opnsense.configure")) })
     }
 
+    /// Diagnostics roll-up: Insight and, when a `*pia*` WireGuard instance
+    /// exists, the PIA tunnel/port/kill-switch/NAT checks. `instance` is the
+    /// registered endpoint name.
     fn status<'a>(
         &'a self,
-        _instance: &'a str,
+        instance: &'a str,
         _routes: &'a Routes,
     ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
-        // TODO: real health/diagnostics.
-        Box::pin(async move { Err(ServiceError::unimplemented("opnsense.status")) })
+        Box::pin(async move {
+            let cfg = tools::resolve_config(instance)
+                .await
+                .map_err(|e| ServiceError::Other(format!("{e:#}")))?;
+            let client = cfg
+                .build_client()
+                .map_err(|e| ServiceError::Transport(e.to_string()))?;
+            let log = insight::LogSource::system_since(tools::unix_now().saturating_sub(86_400));
+            let r = health::rollup(&client, &cfg, &log).await;
+            Ok(ServiceStatus {
+                healthy: r.healthy,
+                detail: match (r.healthy, r.unverified.is_empty()) {
+                    (true, true) => "ok".to_string(),
+                    (true, false) => format!("ok; unverified: {}", r.unverified.join("; ")),
+                    (false, _) => r
+                        .findings
+                        .iter()
+                        .chain(&r.unverified)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                },
+                ..Default::default()
+            })
+        })
     }
 }
 
