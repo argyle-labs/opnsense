@@ -644,18 +644,28 @@ impl Healer<'_> {
             if !self.post_ok("disable instance", &off).await? {
                 return Ok(None);
             }
-            self.post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
-                .await?;
-            let enabled = self.post_ok("enable instance", &on).await?;
-            self.post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
-                .await?;
-            Ok::<Option<bool>, OpnsenseError>(Some(enabled))
+            if !self
+                .post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .await?
+            {
+                return Ok(Some(Some("reconfigure denied after disable")));
+            }
+            if !self.post_ok("enable instance", &on).await? {
+                return Ok(Some(Some("enable denied")));
+            }
+            if !self
+                .post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .await?
+            {
+                return Ok(Some(Some("reconfigure denied after enable")));
+            }
+            Ok::<Option<Option<&str>>, OpnsenseError>(Some(None))
         }
         .await;
         let cause = match rest {
             Ok(None) => return Ok(false),
-            Ok(Some(true)) => return Ok(true),
-            Ok(Some(false)) => "enable denied".to_string(),
+            Ok(Some(None)) => return Ok(true),
+            Ok(Some(Some(c))) => c.to_string(),
             // OPNsense may have saved enabled=0 even when the disable reply was lost.
             Err(e) => e.to_string(),
         };
@@ -762,12 +772,19 @@ impl Healer<'_> {
         t: &VpnTunnel,
         after: &mut Option<u64>,
     ) -> Result<Option<String>, OpnsenseError> {
-        if self.reconfigure().await? {
+        let applied = self.reconfigure().await?;
+        if applied {
             *after = self.recheck(&t.device).await?;
         }
         if after.is_none() {
             let bounce = "wireguard/server/toggle_server";
             match (&t.uuid, &t.bounce_refused) {
+                // A bounce saves toggles it cannot apply without reconfigure.
+                _ if !applied => self.skip(
+                    "bounce instance",
+                    bounce,
+                    "wireguard/service/reconfigure denied; grant VPN: WireGuard: Configuration/Status".to_string(),
+                ),
                 (_, Some(why)) => self.skip("bounce instance", bounce, why.clone()),
                 (None, None) => self.skip(
                     "bounce instance",
@@ -1487,6 +1504,59 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn heal_skips_the_bounce_when_reconfigure_is_denied() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            (
+                "POST",
+                "wireguard/service/reconfigure",
+                vec![(403, String::new())],
+            ),
+            ("POST", "toggle_server/srv-4/0", reply("Disabled")),
+            ("GET", CRON_JOBS, ok(json!({ "rows": [] }))),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let r = r.unwrap();
+        assert!(!posts(&calls).iter().any(|p| p.contains("toggle_server")));
+        let skip = r.tunnels[0]
+            .steps
+            .iter()
+            .find(|s| s.action == "bounce instance")
+            .unwrap();
+        assert!(
+            skip.result.contains("VPN: WireGuard: Configuration/Status"),
+            "{}",
+            skip.result
+        );
+    }
+
+    #[test]
+    fn heal_rescues_the_instance_when_reconfigure_is_denied_mid_bounce() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            (
+                "POST",
+                "wireguard/service/reconfigure",
+                vec![(200, r#"{"result":"ok"}"#.into()), (403, String::new())],
+            ),
+            ("POST", "toggle_server/srv-4/0", reply("Disabled")),
+            ("POST", "toggle_server/srv-4/1", reply("Enabled")),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let e = heal_error(r);
+        assert!(e.contains("reconfigure denied after disable"), "{e}");
+        assert_eq!(
+            posts(&calls)[..3],
+            [
+                "wireguard/service/reconfigure",
+                "wireguard/server/toggle_server/srv-4/0",
+                "wireguard/service/reconfigure",
+            ]
+        );
+        assert_eq!(posts(&calls)[3], "wireguard/server/toggle_server/srv-4/1");
     }
 
     #[test]
