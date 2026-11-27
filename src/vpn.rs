@@ -230,7 +230,7 @@ fn server_device(row: &Value, gateways: &[Value]) -> Option<String> {
 }
 
 /// `ifname` may hold the instance name rather than the device, so only a `wgN` value counts.
-fn show_device(row: &Value) -> Option<String> {
+pub(crate) fn show_device(row: &Value) -> Option<String> {
     WG_DEVICE_KEYS
         .iter()
         .filter_map(|k| value_str(row, k))
