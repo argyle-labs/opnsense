@@ -34,7 +34,6 @@ pub enum FindingKind {
     MissingPrivilege,
     EndpointUnavailable,
     StaleTunnel,
-    NoGateway,
     GatewayUnmonitored,
 }
 
@@ -75,17 +74,29 @@ pub struct PolicyRoute {
     pub hosts: Vec<String>,
 }
 
+/// Outbound tunnels have a gateway (egress for policy routing); inbound
+/// instances (road-warrior servers) have none and idle peers are normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelRole {
+    Outbound,
+    Inbound,
+    /// Gateways were unreadable, so the role is unknown.
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VpnTunnel {
     pub device: String,
     pub instance: Option<String>,
     pub uuid: Option<String>,
     pub enabled: bool,
+    pub role: TunnelRole,
     pub peer_endpoints: Vec<String>,
     /// Freshest peer handshake (unix seconds).
     pub latest_handshake: Option<u64>,
     pub handshake_age_secs: Option<u64>,
-    /// `None` when the handshakes could not be read.
+    /// `None` when the handshakes could not be read; always `false` for inbound.
     pub stale: Option<bool>,
     pub gateways: Vec<TunnelGateway>,
     pub routes: Vec<PolicyRoute>,
@@ -374,10 +385,6 @@ pub fn vpn_health(
                 .as_deref()
                 .map(|show| device_handshake(show, &device))
                 .unwrap_or_default();
-            let stale = views
-                .show
-                .as_ref()
-                .map(|_| enabled && is_stale(latest_handshake, now, stale_after_secs));
             let gateways: Vec<TunnelGateway> = views
                 .gateways
                 .iter()
@@ -386,6 +393,16 @@ pub fn vpn_health(
                 .filter(|g| !field_true(g, "disabled"))
                 .map(|g| tunnel_gateway(g, status))
                 .collect();
+            let role = match (&views.gateways, gateways.is_empty()) {
+                (None, _) => TunnelRole::Unknown,
+                (Some(_), true) => TunnelRole::Inbound,
+                (Some(_), false) => TunnelRole::Outbound,
+            };
+            let stale = views.show.as_ref().map(|_| {
+                role != TunnelRole::Inbound
+                    && enabled
+                    && is_stale(latest_handshake, now, stale_after_secs)
+            });
             let routes: Vec<PolicyRoute> = gateways
                 .iter()
                 .flat_map(|g| policy_routes(rules, aliases, &g.name))
@@ -405,6 +422,7 @@ pub fn vpn_health(
                 instance: server.and_then(|s| value_str(s, "name")),
                 uuid: server.and_then(|s| value_str(s, "uuid")),
                 enabled,
+                role,
                 peer_endpoints,
                 latest_handshake,
                 handshake_age_secs: latest_handshake.map(|t| now.saturating_sub(t)),
@@ -434,18 +452,6 @@ pub fn vpn_health(
                 kind: FindingKind::StaleTunnel,
                 tunnel: Some(t.device.clone()),
                 message: format!("tunnel {} is stale ({age}){hosts}", t.device),
-                endpoint: None,
-                privilege: None,
-            });
-        }
-        if t.enabled && views.gateways.is_some() && t.gateways.is_empty() {
-            findings.push(VpnFinding {
-                kind: FindingKind::NoGateway,
-                tunnel: Some(t.device.clone()),
-                message: format!(
-                    "tunnel {} has no enabled gateway on its interface",
-                    t.device
-                ),
                 endpoint: None,
                 privilege: None,
             });
@@ -627,7 +633,7 @@ impl Healer<'_> {
     }
 
     /// Enable a disabled PIAWireguard cron job, or say why a shell is needed.
-    async fn pia_cron(&mut self) -> Result<Option<String>, OpnsenseError> {
+    async fn pia_cron(&mut self, t: &VpnTunnel) -> Result<Option<String>, OpnsenseError> {
         let jobs: SearchResult<Value> = match get_json(self.client, &self.cfg.api_url(CRON_JOBS))
             .await
         {
@@ -649,6 +655,20 @@ impl Healer<'_> {
                 })
             })
             .collect();
+        if !plausibly_pia(t, &pia) {
+            self.skip(
+                "enable PIAWireguard cron job",
+                CRON_JOBS,
+                format!(
+                    "tunnel {} is not one PIAWireguard manages (no PIA instance or gateway name, and no PIA cron job names it)",
+                    t.device
+                ),
+            );
+            return Ok(Some(format!(
+                "tunnel {} is still stale and is not a PIA tunnel; check its peer from VPN > WireGuard",
+                t.device
+            )));
+        }
         if pia.is_empty() {
             return Ok(Some(
                 "no cron job runs PIAWireguard.py, and the OPNsense API cannot run a configd action on demand. Install its configd action (actions_piawireguard.conf) and add the job in System > Settings > Cron, or run /conf/PIAWireguard.py from the firewall shell".to_string(),
@@ -705,7 +725,7 @@ impl Healer<'_> {
         }
         let needs_shell = match after {
             Some(_) => None,
-            None => self.pia_cron().await?,
+            None => self.pia_cron(t).await?,
         };
         Ok(TunnelHeal {
             device: t.device.clone(),
@@ -718,7 +738,32 @@ impl Healer<'_> {
     }
 }
 
-/// Heal stale tunnels: reconfigure WireGuard, then bounce the one instance,
+/// PIAWireguard names its instances and gateways after PIA; a cron job may
+/// also name the tunnel it manages in its parameters.
+fn plausibly_pia(t: &VpnTunnel, pia_jobs: &[&Value]) -> bool {
+    let named_pia = t
+        .instance
+        .iter()
+        .chain(t.gateways.iter().map(|g| &g.name))
+        .any(|n| n.to_ascii_lowercase().contains("pia"));
+    let names: Vec<String> = t
+        .instance
+        .iter()
+        .chain(std::iter::once(&t.device))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    named_pia
+        || pia_jobs.iter().any(|j| {
+            ["command", "parameters", "description"].iter().any(|k| {
+                value_str(j, k).is_some_and(|v| {
+                    let v = v.to_ascii_lowercase();
+                    names.iter().any(|n| v.contains(n.as_str()))
+                })
+            })
+        })
+}
+
+/// Heal stale outbound tunnels: reconfigure WireGuard, then bounce the one instance,
 /// then fall back to the PIAWireguard cron job. Never writes gateways or routes.
 pub async fn heal_vpn(
     client: &reqwest::Client,
@@ -726,21 +771,36 @@ pub async fn heal_vpn(
     opts: &HealOptions<'_>,
 ) -> Result<VpnHealReport, OpnsenseError> {
     let before = read_vpn_health(client, cfg, opts.stale_after_secs, (opts.now)()).await?;
-    if let Some(sel) = opts.tunnel
-        && !before
+    if let Some(sel) = opts.tunnel {
+        let Some(t) = before
             .tunnels
             .iter()
-            .any(|t| t.device == sel || t.instance.as_deref() == Some(sel))
-    {
-        return Err(OpnsenseError::NotFound {
-            kind: "WireGuard tunnel",
-            selector: sel.to_string(),
-        });
+            .find(|t| t.device == sel || t.instance.as_deref() == Some(sel))
+        else {
+            return Err(OpnsenseError::NotFound {
+                kind: "WireGuard tunnel",
+                selector: sel.to_string(),
+            });
+        };
+        match t.role {
+            TunnelRole::Outbound => {}
+            TunnelRole::Inbound => {
+                return Err(OpnsenseError::InvalidArgument(format!(
+                    "tunnel {sel} ({}) has no gateway, so it is an inbound instance; heal only touches outbound tunnels",
+                    t.device
+                )));
+            }
+            TunnelRole::Unknown => {
+                return Err(OpnsenseError::InvalidArgument(format!(
+                    "cannot tell whether tunnel {sel} is outbound: gateways unreadable (needs System: Gateways)"
+                )));
+            }
+        }
     }
     let targets: Vec<VpnTunnel> = before
         .tunnels
         .iter()
-        .filter(|t| t.stale == Some(true))
+        .filter(|t| t.role == TunnelRole::Outbound && t.stale == Some(true))
         .filter(|t| {
             opts.tunnel
                 .is_none_or(|sel| t.device == sel || t.instance.as_deref() == Some(sel))
@@ -1166,12 +1226,117 @@ mod tests {
     }
 
     #[test]
-    fn heal_refuses_to_bounce_when_gateways_are_unreadable() {
+    fn heal_refuses_when_gateways_are_unreadable() {
         let mut routes = read_routes(STALE_AT, "1");
         routes[2].2 = denied();
-        let t = refused_bounce(routes);
-        assert!(t.steps.iter().any(|s| s.result
-            == "skipped: gateways unreadable (needs System: Gateways); refusing to bounce"));
+        let (r, calls) = heal_with(routes.clone(), Some("wg4"));
+        assert!(
+            matches!(r, Err(OpnsenseError::InvalidArgument(m)) if m.contains("gateways unreadable"))
+        );
+        assert!(posts(&calls).is_empty());
+        let (r, calls) = heal_with(routes, None);
+        assert!(r.unwrap().tunnels.is_empty());
+        assert!(posts(&calls).is_empty());
+    }
+
+    /// wg1 (`Home`) as a road-warrior server: no gateway, idle phone peer.
+    fn inbound_idle_routes() -> Vec<Route> {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut sh = show(STALE_AT);
+        sh["rows"][2]["latest-handshake"] = json!(NOW - 3600);
+        routes[0].2 = ok(sh);
+        let mut gw = gateways("1");
+        gw["rows"].as_array_mut().unwrap().remove(2);
+        routes[2].2 = ok(gw);
+        routes
+    }
+
+    #[test]
+    fn idle_inbound_instance_is_never_stale_or_unhealthy() {
+        let mut routes = inbound_idle_routes();
+        let mut sh = show(NOW - 5);
+        sh["rows"][2]["latest-handshake"] = json!(NOW - 3600);
+        routes[0].2 = ok(sh);
+        let mut gw = gateways("0");
+        gw["rows"].as_array_mut().unwrap().remove(2);
+        gw["rows"][1]["monitor"] = json!("10.29.0.1");
+        routes[2].2 = ok(gw);
+        let mut st = gateway_status();
+        st["items"][1]["status"] = json!("");
+        routes[3].2 = ok(st);
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let h = r.unwrap();
+        let wg1 = h.tunnels.iter().find(|t| t.device == "wg1").unwrap();
+        assert_eq!(wg1.role, TunnelRole::Inbound);
+        assert_eq!(wg1.stale, Some(false));
+        assert_eq!(wg1.handshake_age_secs, Some(3600));
+        assert!(h.findings.is_empty(), "{:?}", h.findings);
+        assert!(h.healthy);
+    }
+
+    #[test]
+    fn heal_leaves_idle_inbound_instance_alone_and_heals_pia() {
+        let mut routes = inbound_idle_routes();
+        routes[0].2 = vec![
+            (200, show(STALE_AT).to_string()),
+            (200, show(NOW - 5).to_string()),
+        ];
+        routes.push(("POST", "wireguard/service/reconfigure", reply("ok")));
+        let (r, calls) = heal_with(routes, None);
+        let r = r.unwrap();
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        let devices: Vec<&str> = r.tunnels.iter().map(|t| t.device.as_str()).collect();
+        assert_eq!(devices, ["wg4"]);
+        assert!(r.tunnels[0].healed);
+    }
+
+    #[test]
+    fn heal_refuses_an_explicit_inbound_tunnel() {
+        let (r, calls) = heal_with(inbound_idle_routes(), Some("Home"));
+        assert!(
+            matches!(r, Err(OpnsenseError::InvalidArgument(m)) if m.contains("inbound") && m.contains("wg1"))
+        );
+        assert!(posts(&calls).is_empty());
+    }
+
+    #[test]
+    fn heal_skips_the_pia_cron_job_for_a_non_pia_tunnel() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut sv = servers();
+        sv["rows"][0]["name"] = json!("Mullvad");
+        routes[1].2 = ok(sv);
+        let mut gw = gateways("1");
+        gw["rows"][1]["name"] = json!("WG_MULLVAD_GW");
+        routes[2].2 = ok(gw);
+        let mut ru = rules();
+        ru["rows"][0]["gateway"] = json!("WG_MULLVAD_GW");
+        ru["rows"][1]["gateway"] = json!("WG_MULLVAD_GW");
+        routes[4].2 = ok(ru);
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", denied()),
+            (
+                "GET",
+                CRON_JOBS,
+                ok(json!({"rows": [{"uuid": "c1", "enabled": "0", "command": "piawireguard monitor"}]})),
+            ),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let t = &r.unwrap().tunnels[0];
+        assert!(!posts(&calls).iter().any(|p| p.starts_with("cron/")));
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.result.contains("not one PIAWireguard manages"))
+        );
+        assert!(
+            t.needs_shell
+                .as_deref()
+                .unwrap()
+                .contains("not a PIA tunnel")
+        );
     }
 
     #[test]
