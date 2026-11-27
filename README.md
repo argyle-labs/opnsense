@@ -86,12 +86,20 @@ OPNsense checks every API call against the privileges of the user that owns the 
 | `opnsense.dhcp.reservation.*` | `kea/dhcpv4/*_reservation`, `kea/service/reconfigure` | Services: DHCP: Kea(v4) |
 | `opnsense.wireguard.handshakes` | `GET wireguard/service/show` | VPN: WireGuard: Status |
 | `opnsense.netflow.health` / `.repair` | `diagnostics/netflow/*` + `core/service/search` / `restart` | Diagnostics: Netflow configuration + Status: Services |
+| `opnsense.vpn.health` | `GET wireguard/service/show`, `wireguard/server/search_server`, `routing/settings/search_gateway`, `routes/gateway/status`, `firewall/filter/search_rule`, `firewall/alias/searchItem` | VPN: WireGuard: Status + VPN: WireGuard: Configuration + System: Gateways + Firewall: Rules [new] + Firewall: Aliases |
+| `opnsense.vpn.heal` | the `vpn.health` reads, `POST wireguard/service/reconfigure`, `wireguard/server/toggle_server/<uuid>/<0\|1>`, `GET cron/settings/search_jobs`, `POST cron/settings/toggle_job/<uuid>/1`, `cron/service/reconfigure` | the `vpn.health` privileges + System: Settings: Cron |
 | `opnsense.pia.forwarded_port` | `GET firewall/alias/searchItem`, `getAliasUUID`, `getItem` | Firewall: Aliases |
 | `opnsense.nat.forward.*` | `firewall/d_nat/*` (+ `diagnostics/interface/get_interface_config` on writes) | Firewall: NAT: Destination NAT (+ unknown for `get_interface_config`: no core ACL entry; `opnsense.privileges` probes it) |
 
-Privilege names come from the opnsense/core master ACL files: [Unbound](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Unbound/ACL/ACL.xml), [Kea](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Kea/ACL/ACL.xml), [Wireguard](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml), [Diagnostics](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Diagnostics/ACL/ACL.xml), [Core](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml).
+Privilege names come from the opnsense/core master ACL files: [Unbound](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Unbound/ACL/ACL.xml), [Kea](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Kea/ACL/ACL.xml), [Wireguard](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml), [Diagnostics](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Diagnostics/ACL/ACL.xml), [Core](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml), [Firewall](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Firewall/ACL/ACL.xml), [Cron](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Cron/ACL/ACL.xml).
 
 `orca opnsense.privileges --name <endpoint>` probes each tool's read endpoint and lists the privileges that came back 403. A 403 from any tool names the endpoint and the privilege it needs.
+
+### VPN tunnel health
+
+`opnsense.vpn.health` reports, per WireGuard device, the freshest peer handshake and whether it is stale, the gateways on that device with their dpinger monitor state, and the enabled pass rules whose gateway is one of them, with each rule's source expanded through firewall aliases. A stale tunnel lists the hosts it strands. A gateway with monitoring disabled, no monitor IP, or dpinger status `none` is a finding naming the Monitor IP / Disable Gateway Monitoring setting. A 403 or 404 on any read becomes a finding naming the endpoint and privilege.
+
+`opnsense.vpn.heal` (admin, `dryRun` previews) works on stale tunnels only, least invasive first, re-reading the handshake after each step: reconfigure WireGuard, then disable and re-enable that one instance (skipped when its gateway carries the default route; re-enabled if anything fails mid-bounce), then enable a disabled PIAWireguard cron job. The OPNsense API cannot run a configd action on demand, so when the PIA cron job is missing or already enabled, `needs_shell` says to run `/conf/PIAWireguard.py` from the firewall shell. Gateways and routes are never written.
 
 ### NAT port forwards
 

@@ -1,0 +1,1129 @@
+//! WireGuard tunnel health and self-heal over the OPNsense REST API.
+//!
+//! `vpn_health` joins four views per tunnel: handshakes (`wireguard/service/show`),
+//! instances (`wireguard/server/search_server`), gateways
+//! (`routing/settings/search_gateway` + `routes/gateway/status`), and the
+//! policy rules that send LAN hosts out each gateway
+//! (`firewall/filter/search_rule`, sources expanded through
+//! `firewall/alias/searchItem`). A 403 or 404 on any view becomes a finding.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use plugin_toolkit::reqwest;
+use plugin_toolkit::serde_json::{Value, json};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    Config, OpnsenseError, SearchResult, alias_content_entries, get_json, post_json, truthy,
+    value_str, value_u64,
+};
+
+const SHOW: &str = "wireguard/service/show";
+const SERVERS: &str = "wireguard/server/search_server?current=1&rowCount=-1";
+const GATEWAYS: &str = "routing/settings/search_gateway?current=1&rowCount=-1";
+const GATEWAY_STATUS: &str = "routes/gateway/status";
+const RULES: &str = "firewall/filter/search_rule?current=1&rowCount=-1";
+const ALIASES: &str = "firewall/alias/searchItem";
+const CRON_JOBS: &str = "cron/settings/search_jobs?current=1&rowCount=-1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    MissingPrivilege,
+    EndpointUnavailable,
+    StaleTunnel,
+    NoGateway,
+    GatewayUnmonitored,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VpnFinding {
+    pub kind: FindingKind,
+    /// WireGuard device (`wg4`) the finding is about, when tunnel-specific.
+    pub tunnel: Option<String>,
+    pub message: String,
+    pub endpoint: Option<String>,
+    /// OPNsense privilege to grant, for `missing_privilege`.
+    pub privilege: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TunnelGateway {
+    pub name: String,
+    pub address: Option<String>,
+    /// Assigned interface id (`opt4`).
+    pub interface: Option<String>,
+    /// The gateway is (or may become) the default route; heal never bounces its tunnel.
+    pub default_route: bool,
+    pub monitor_disabled: bool,
+    pub monitor_ip: Option<String>,
+    /// dpinger status from `routes/gateway/status` (`none` = not monitored).
+    pub status: Option<String>,
+    pub status_translated: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PolicyRoute {
+    pub rule_uuid: Option<String>,
+    pub description: Option<String>,
+    pub gateway: String,
+    /// Rule source as written (an alias name, address, or list).
+    pub source: String,
+    /// Source expanded through firewall aliases.
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VpnTunnel {
+    pub device: String,
+    pub instance: Option<String>,
+    pub uuid: Option<String>,
+    pub enabled: bool,
+    pub peer_endpoints: Vec<String>,
+    /// Freshest peer handshake (unix seconds).
+    pub latest_handshake: Option<u64>,
+    pub handshake_age_secs: Option<u64>,
+    /// `None` when the handshakes could not be read.
+    pub stale: Option<bool>,
+    pub gateways: Vec<TunnelGateway>,
+    pub routes: Vec<PolicyRoute>,
+    /// Hosts policy-routed into this tunnel while it is stale.
+    pub stranded_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VpnHealth {
+    pub stale_after_secs: u64,
+    pub tunnels: Vec<VpnTunnel>,
+    pub findings: Vec<VpnFinding>,
+    pub healthy: bool,
+}
+
+/// Raw views read from the appliance; `None` marks one that was denied or absent.
+#[derive(Debug, Default)]
+pub struct VpnViews {
+    pub show: Option<Vec<Value>>,
+    pub servers: Option<Vec<Value>>,
+    pub gateways: Option<Vec<Value>>,
+    pub gateway_status: Option<Vec<Value>>,
+    pub rules: Option<Vec<Value>>,
+    pub aliases: Option<Vec<Value>>,
+}
+
+fn endpoint_finding(path: &str, e: &OpnsenseError) -> Option<VpnFinding> {
+    let endpoint = format!("/api/{}", path.split('?').next().unwrap_or(path));
+    match e {
+        OpnsenseError::Forbidden { privilege, .. } => Some(VpnFinding {
+            kind: FindingKind::MissingPrivilege,
+            tunnel: None,
+            message: e.to_string(),
+            endpoint: Some(endpoint),
+            privilege: Some(privilege.to_string()),
+        }),
+        OpnsenseError::Api { status: 404, .. } => Some(VpnFinding {
+            kind: FindingKind::EndpointUnavailable,
+            tunnel: None,
+            message: format!("{endpoint} is not available on this OPNsense release (404)"),
+            endpoint: Some(endpoint),
+            privilege: None,
+        }),
+        _ => None,
+    }
+}
+
+/// GET `path`, turning a 403/404 into a finding instead of an error.
+async fn optional<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    cfg: &Config,
+    path: &str,
+    findings: &mut Vec<VpnFinding>,
+) -> Result<Option<T>, OpnsenseError> {
+    match get_json(client, &cfg.api_url(path)).await {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => match endpoint_finding(path, &e) {
+            Some(f) => {
+                findings.push(f);
+                Ok(None)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+async fn rows(
+    client: &reqwest::Client,
+    cfg: &Config,
+    path: &str,
+    findings: &mut Vec<VpnFinding>,
+) -> Result<Option<Vec<Value>>, OpnsenseError> {
+    Ok(optional::<SearchResult<Value>>(client, cfg, path, findings)
+        .await?
+        .map(|r| r.rows))
+}
+
+pub async fn read_views(
+    client: &reqwest::Client,
+    cfg: &Config,
+    findings: &mut Vec<VpnFinding>,
+) -> Result<VpnViews, OpnsenseError> {
+    let status: Option<Value> = optional(client, cfg, GATEWAY_STATUS, findings).await?;
+    Ok(VpnViews {
+        show: rows(client, cfg, SHOW, findings).await?,
+        servers: rows(client, cfg, SERVERS, findings).await?,
+        gateways: rows(client, cfg, GATEWAYS, findings).await?,
+        gateway_status: status.map(|s| {
+            s.get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        }),
+        rules: rows(client, cfg, RULES, findings).await?,
+        aliases: rows(client, cfg, ALIASES, findings).await?,
+    })
+}
+
+fn field_true(row: &Value, key: &str) -> bool {
+    row.get(key).is_some_and(truthy)
+}
+
+fn server_device(row: &Value) -> Option<String> {
+    value_str(row, "interface").or_else(|| value_str(row, "instance").map(|i| format!("wg{i}")))
+}
+
+/// Freshest handshake and the endpoints of `device`'s peers in `show` rows.
+fn device_handshake(show: &[Value], device: &str) -> (Option<u64>, Vec<String>) {
+    let peers = show.iter().filter(|r| {
+        r.get("type").and_then(Value::as_str) == Some("peer")
+            && value_str(r, "if").as_deref() == Some(device)
+    });
+    let mut latest = None;
+    let mut endpoints = Vec::new();
+    for p in peers {
+        if let Some(t) = value_u64(p, "latest-handshake").filter(|t| *t > 0) {
+            latest = latest.max(Some(t));
+        }
+        if let Some(e) = value_str(p, "endpoint").filter(|e| e != "(none)") {
+            endpoints.push(e);
+        }
+    }
+    (latest, endpoints)
+}
+
+fn is_stale(latest: Option<u64>, now: u64, stale_after_secs: u64) -> bool {
+    latest.is_none_or(|t| now.saturating_sub(t) > stale_after_secs)
+}
+
+/// Expand rule-source tokens through aliases (nested aliases included).
+fn expand_hosts(source: &str, aliases: &[Value]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<String> = alias_content_entries(&Value::String(source.to_string()));
+    while let Some(token) = todo.pop() {
+        let alias = aliases
+            .iter()
+            .find(|a| value_str(a, "name").as_deref() == Some(token.as_str()));
+        match alias {
+            Some(a) => {
+                if seen.insert(token) {
+                    todo.extend(alias_content_entries(
+                        a.get("content").unwrap_or(&Value::Null),
+                    ));
+                }
+            }
+            None => {
+                out.insert(token);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// `search_rule` may render the gateway as `NAME` or `NAME - address`.
+fn rule_uses_gateway(rule_gateway: &str, name: &str) -> bool {
+    rule_gateway == name
+        || rule_gateway
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
+fn policy_routes(rules: &[Value], aliases: &[Value], gateway: &str) -> Vec<PolicyRoute> {
+    rules
+        .iter()
+        .filter(|r| r.get("enabled").is_none_or(truthy))
+        .filter(|r| value_str(r, "action").is_none_or(|a| a.eq_ignore_ascii_case("pass")))
+        .filter(|r| value_str(r, "gateway").is_some_and(|g| rule_uses_gateway(&g, gateway)))
+        .map(|r| {
+            let source = value_str(r, "source_net").unwrap_or_else(|| "any".to_string());
+            PolicyRoute {
+                rule_uuid: value_str(r, "uuid"),
+                description: value_str(r, "description"),
+                gateway: gateway.to_string(),
+                hosts: expand_hosts(&source, aliases),
+                source,
+            }
+        })
+        .collect()
+}
+
+fn tunnel_gateway(row: &Value, status: &[Value]) -> TunnelGateway {
+    let name = value_str(row, "name").unwrap_or_default();
+    let st = status
+        .iter()
+        .find(|s| value_str(s, "name").as_deref() == Some(name.as_str()));
+    TunnelGateway {
+        address: value_str(row, "gateway"),
+        interface: value_str(row, "interface"),
+        default_route: field_true(row, "defaultgw") || field_true(row, "upstream"),
+        monitor_disabled: field_true(row, "monitor_disable"),
+        monitor_ip: value_str(row, "monitor").filter(|m| m != "~"),
+        status: st.and_then(|s| value_str(s, "status")),
+        status_translated: st.and_then(|s| value_str(s, "status_translated")),
+        name,
+    }
+}
+
+fn monitor_finding(device: &str, gw: &TunnelGateway) -> Option<VpnFinding> {
+    let unmonitored_status = gw.status.as_deref() == Some("none");
+    if !gw.monitor_disabled && gw.monitor_ip.is_some() && !unmonitored_status {
+        return None;
+    }
+    let what = if gw.monitor_disabled {
+        "has gateway monitoring disabled".to_string()
+    } else if gw.monitor_ip.is_none() {
+        "has no monitor IP".to_string()
+    } else {
+        "reports dpinger status \"none\"".to_string()
+    };
+    Some(VpnFinding {
+        kind: FindingKind::GatewayUnmonitored,
+        tunnel: Some(device.to_string()),
+        message: format!(
+            "gateway {} ({device}) {what}, so a dead tunnel never marks it down. Set System > Gateways > Configuration > {} > \"Monitor IP\" (`monitor`) to an address reachable only through the tunnel and clear \"Disable Gateway Monitoring\" (`monitor_disable`). PIA does not answer ICMP on its tunnel VIP, so do not use the gateway address.",
+            gw.name, gw.name
+        ),
+        endpoint: Some("/api/routing/settings/set_gateway/<uuid>".to_string()),
+        privilege: None,
+    })
+}
+
+pub fn vpn_health(
+    views: VpnViews,
+    mut findings: Vec<VpnFinding>,
+    now: u64,
+    stale_after_secs: u64,
+) -> VpnHealth {
+    let mut devices: BTreeSet<String> = BTreeSet::new();
+    for r in views.servers.iter().flatten() {
+        devices.extend(server_device(r));
+    }
+    for r in views.show.iter().flatten() {
+        devices.extend(value_str(r, "if"));
+    }
+    let empty = Vec::new();
+    let status = views.gateway_status.as_ref().unwrap_or(&empty);
+    let rules = views.rules.as_ref().unwrap_or(&empty);
+    let aliases = views.aliases.as_ref().unwrap_or(&empty);
+
+    let tunnels: Vec<VpnTunnel> = devices
+        .into_iter()
+        .map(|device| {
+            let server = views
+                .servers
+                .iter()
+                .flatten()
+                .find(|r| server_device(r).as_deref() == Some(device.as_str()));
+            let enabled = server.is_none_or(|s| s.get("enabled").is_none_or(truthy));
+            let (latest_handshake, peer_endpoints) = views
+                .show
+                .as_deref()
+                .map(|show| device_handshake(show, &device))
+                .unwrap_or_default();
+            let stale = views
+                .show
+                .as_ref()
+                .map(|_| enabled && is_stale(latest_handshake, now, stale_after_secs));
+            let gateways: Vec<TunnelGateway> = views
+                .gateways
+                .iter()
+                .flatten()
+                .filter(|g| value_str(g, "if").as_deref() == Some(device.as_str()))
+                .filter(|g| !field_true(g, "disabled"))
+                .map(|g| tunnel_gateway(g, status))
+                .collect();
+            let routes: Vec<PolicyRoute> = gateways
+                .iter()
+                .flat_map(|g| policy_routes(rules, aliases, &g.name))
+                .collect();
+            let stranded_hosts = if stale == Some(true) {
+                routes
+                    .iter()
+                    .flat_map(|r| r.hosts.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            VpnTunnel {
+                instance: server.and_then(|s| value_str(s, "name")),
+                uuid: server.and_then(|s| value_str(s, "uuid")),
+                enabled,
+                peer_endpoints,
+                latest_handshake,
+                handshake_age_secs: latest_handshake.map(|t| now.saturating_sub(t)),
+                stale,
+                gateways,
+                routes,
+                stranded_hosts,
+                device,
+            }
+        })
+        .collect();
+
+    for t in &tunnels {
+        if t.stale == Some(true) {
+            let age = t
+                .handshake_age_secs
+                .map_or("no handshake".to_string(), |a| {
+                    format!("last handshake {a}s ago")
+                });
+            let hosts = if t.stranded_hosts.is_empty() {
+                String::new()
+            } else {
+                format!("; stranding {}", t.stranded_hosts.join(", "))
+            };
+            findings.push(VpnFinding {
+                kind: FindingKind::StaleTunnel,
+                tunnel: Some(t.device.clone()),
+                message: format!("tunnel {} is stale ({age}){hosts}", t.device),
+                endpoint: None,
+                privilege: None,
+            });
+        }
+        if t.enabled && views.gateways.is_some() && t.gateways.is_empty() {
+            findings.push(VpnFinding {
+                kind: FindingKind::NoGateway,
+                tunnel: Some(t.device.clone()),
+                message: format!(
+                    "tunnel {} has no enabled gateway on its interface",
+                    t.device
+                ),
+                endpoint: None,
+                privilege: None,
+            });
+        }
+        findings.extend(
+            t.gateways
+                .iter()
+                .filter_map(|g| monitor_finding(&t.device, g)),
+        );
+    }
+    let healthy = findings.is_empty();
+    VpnHealth {
+        stale_after_secs,
+        tunnels,
+        findings,
+        healthy,
+    }
+}
+
+pub async fn read_vpn_health(
+    client: &reqwest::Client,
+    cfg: &Config,
+    stale_after_secs: u64,
+    now: u64,
+) -> Result<VpnHealth, OpnsenseError> {
+    let mut findings = Vec::new();
+    let views = read_views(client, cfg, &mut findings).await?;
+    Ok(vpn_health(views, findings, now, stale_after_secs))
+}
+
+// ── heal ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VpnHealStep {
+    pub action: String,
+    pub endpoint: String,
+    pub result: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TunnelHeal {
+    pub device: String,
+    pub instance: Option<String>,
+    pub steps: Vec<VpnHealStep>,
+    pub healed: bool,
+    pub handshake_age_secs_after: Option<u64>,
+    /// What remains when the API has no further fix; the operator needs a shell.
+    pub needs_shell: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VpnHealReport {
+    pub before: VpnHealth,
+    pub tunnels: Vec<TunnelHeal>,
+}
+
+pub struct HealOptions<'a> {
+    /// Device (`wg4`) or instance name; `None` heals every stale tunnel.
+    pub tunnel: Option<&'a str>,
+    pub stale_after_secs: u64,
+    /// Wait after each fix before re-reading handshakes.
+    pub settle: Duration,
+    pub now: &'a (dyn Fn() -> u64 + Sync),
+}
+
+struct Healer<'a> {
+    client: &'a reqwest::Client,
+    cfg: &'a Config,
+    opts: &'a HealOptions<'a>,
+    steps: Vec<VpnHealStep>,
+}
+
+impl Healer<'_> {
+    /// POST `path`; a 403 is recorded as a denied step and returns `false`.
+    async fn post(&mut self, action: &str, path: &str) -> Result<bool, OpnsenseError> {
+        let endpoint = format!("/api/{path}");
+        match post_json(self.client, &self.cfg.api_url(path), &json!({})).await {
+            Ok(v) => {
+                self.steps.push(VpnHealStep {
+                    action: action.to_string(),
+                    endpoint,
+                    result: v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ok")
+                        .to_string(),
+                });
+                Ok(true)
+            }
+            Err(e @ OpnsenseError::Forbidden { .. }) => {
+                self.steps.push(VpnHealStep {
+                    action: action.to_string(),
+                    endpoint,
+                    result: format!("denied: {e}"),
+                });
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn skip(&mut self, action: &str, endpoint: &str, why: String) {
+        self.steps.push(VpnHealStep {
+            action: action.to_string(),
+            endpoint: format!("/api/{endpoint}"),
+            result: format!("skipped: {why}"),
+        });
+    }
+
+    /// Wait the settle window, then return the device's handshake age if fresh.
+    async fn recheck(&mut self, device: &str) -> Result<Option<u64>, OpnsenseError> {
+        if !self.opts.settle.is_zero() {
+            plugin_toolkit::time::sleep(self.opts.settle).await;
+        }
+        let show: SearchResult<Value> = get_json(self.client, &self.cfg.api_url(SHOW)).await?;
+        let (latest, _) = device_handshake(&show.rows, device);
+        let now = (self.opts.now)();
+        self.steps.push(VpnHealStep {
+            action: "re-check handshake".to_string(),
+            endpoint: format!("/api/{SHOW}"),
+            result: latest.map_or("no handshake".to_string(), |t| {
+                format!("last handshake {}s ago", now.saturating_sub(t))
+            }),
+        });
+        Ok(latest
+            .filter(|_| !is_stale(latest, now, self.opts.stale_after_secs))
+            .map(|t| now.saturating_sub(t)))
+    }
+
+    async fn reconfigure(&mut self) -> Result<bool, OpnsenseError> {
+        self.post("reconfigure WireGuard", "wireguard/service/reconfigure")
+            .await
+    }
+
+    /// Disable then re-enable one instance; re-enables on any failure after
+    /// the disable so the tunnel is never left off.
+    async fn bounce(&mut self, uuid: &str) -> Result<bool, OpnsenseError> {
+        let off = format!("wireguard/server/toggle_server/{uuid}/0");
+        let on = format!("wireguard/server/toggle_server/{uuid}/1");
+        if !self.post("disable instance", &off).await? {
+            return Ok(false);
+        }
+        let rest = async {
+            self.reconfigure().await?;
+            let enabled = self.post("enable instance", &on).await?;
+            self.reconfigure().await?;
+            Ok::<bool, OpnsenseError>(enabled)
+        }
+        .await;
+        match rest {
+            Ok(true) => Ok(true),
+            outcome => {
+                let rescued = post_json(self.client, &self.cfg.api_url(&on), &json!({}))
+                    .await
+                    .is_ok()
+                    && post_json(
+                        self.client,
+                        &self.cfg.api_url("wireguard/service/reconfigure"),
+                        &json!({}),
+                    )
+                    .await
+                    .is_ok();
+                let state = if rescued {
+                    "was re-enabled"
+                } else {
+                    "may be left disabled; check VPN > WireGuard > Instances"
+                };
+                Err(OpnsenseError::Rejected {
+                    result: "bounce failed".to_string(),
+                    body: format!(
+                        "instance {uuid} {state}: {}",
+                        outcome
+                            .err()
+                            .map_or("enable denied".to_string(), |e| e.to_string())
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Enable a disabled PIAWireguard cron job, or say why a shell is needed.
+    async fn pia_cron(&mut self) -> Result<Option<String>, OpnsenseError> {
+        let jobs: SearchResult<Value> = match get_json(self.client, &self.cfg.api_url(CRON_JOBS))
+            .await
+        {
+            Ok(j) => j,
+            Err(e @ OpnsenseError::Forbidden { .. }) => {
+                self.skip("find PIAWireguard cron job", CRON_JOBS, e.to_string());
+                return Ok(Some(format!(
+                    "could not read cron jobs ({e}); otherwise run /conf/PIAWireguard.py from the firewall shell"
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        let pia: Vec<&Value> = jobs
+            .rows
+            .iter()
+            .filter(|j| {
+                ["command", "description", "origin"].iter().any(|k| {
+                    value_str(j, k).is_some_and(|v| v.to_ascii_lowercase().contains("pia"))
+                })
+            })
+            .collect();
+        if pia.is_empty() {
+            return Ok(Some(
+                "no cron job runs PIAWireguard.py, and the OPNsense API cannot run a configd action on demand. Install its configd action (actions_piawireguard.conf) and add the job in System > Settings > Cron, or run /conf/PIAWireguard.py from the firewall shell".to_string(),
+            ));
+        }
+        let disabled: Vec<String> = pia
+            .iter()
+            .filter(|j| !j.get("enabled").is_some_and(truthy))
+            .filter_map(|j| value_str(j, "uuid"))
+            .collect();
+        if disabled.is_empty() {
+            return Ok(Some(
+                "the PIAWireguard cron job is enabled yet the tunnel stays stale, so PIAWireguard.py itself is failing (for example TLS verification of the PIA meta server). The API cannot run it on demand or show its output: run /conf/PIAWireguard.py from the firewall shell".to_string(),
+            ));
+        }
+        let mut changed = false;
+        for uuid in disabled {
+            changed |= self
+                .post(
+                    "enable PIAWireguard cron job",
+                    &format!("cron/settings/toggle_job/{uuid}/1"),
+                )
+                .await?;
+        }
+        if changed {
+            self.post("apply cron", "cron/service/reconfigure").await?;
+            return Ok(None);
+        }
+        Ok(Some(
+            "the PIAWireguard cron job is disabled and could not be enabled; run /conf/PIAWireguard.py from the firewall shell".to_string(),
+        ))
+    }
+
+    async fn heal(&mut self, t: &VpnTunnel) -> Result<TunnelHeal, OpnsenseError> {
+        let mut after = None;
+        if self.reconfigure().await? {
+            after = self.recheck(&t.device).await?;
+        }
+        if after.is_none() {
+            let bounce = "wireguard/server/toggle_server";
+            match (&t.uuid, t.gateways.iter().find(|g| g.default_route)) {
+                (_, Some(g)) => self.skip(
+                    "bounce instance",
+                    bounce,
+                    format!("gateway {} carries the default route", g.name),
+                ),
+                (None, None) => self.skip(
+                    "bounce instance",
+                    bounce,
+                    "instance uuid unknown (wireguard/server/search_server unreadable)".to_string(),
+                ),
+                (Some(uuid), None) => {
+                    if self.bounce(uuid).await? {
+                        after = self.recheck(&t.device).await?;
+                    }
+                }
+            }
+        }
+        let needs_shell = match after {
+            Some(_) => None,
+            None => self.pia_cron().await?,
+        };
+        Ok(TunnelHeal {
+            device: t.device.clone(),
+            instance: t.instance.clone(),
+            steps: std::mem::take(&mut self.steps),
+            healed: after.is_some(),
+            handshake_age_secs_after: after,
+            needs_shell,
+        })
+    }
+}
+
+/// Heal stale tunnels: reconfigure WireGuard, then bounce the one instance,
+/// then fall back to the PIAWireguard cron job. Never writes gateways or routes.
+pub async fn heal_vpn(
+    client: &reqwest::Client,
+    cfg: &Config,
+    opts: &HealOptions<'_>,
+) -> Result<VpnHealReport, OpnsenseError> {
+    let before = read_vpn_health(client, cfg, opts.stale_after_secs, (opts.now)()).await?;
+    if let Some(sel) = opts.tunnel
+        && !before
+            .tunnels
+            .iter()
+            .any(|t| t.device == sel || t.instance.as_deref() == Some(sel))
+    {
+        return Err(OpnsenseError::NotFound {
+            kind: "WireGuard tunnel",
+            selector: sel.to_string(),
+        });
+    }
+    let targets: Vec<VpnTunnel> = before
+        .tunnels
+        .iter()
+        .filter(|t| t.stale == Some(true))
+        .filter(|t| {
+            opts.tunnel
+                .is_none_or(|sel| t.device == sel || t.instance.as_deref() == Some(sel))
+        })
+        .cloned()
+        .collect();
+    let mut healer = Healer {
+        client,
+        cfg,
+        opts,
+        steps: Vec::new(),
+    };
+    let mut tunnels = Vec::new();
+    for t in &targets {
+        tunnels.push(healer.heal(t).await?);
+    }
+    Ok(VpnHealReport { before, tunnels })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_toolkit::abi::{HttpRequest, HttpResponse};
+    use std::sync::{Arc, Mutex};
+
+    type Calls = Arc<Mutex<Vec<(String, String)>>>;
+    /// `(method, url suffix, responses)`: the n-th matching call gets the n-th
+    /// response, the last one repeating.
+    type Route = (&'static str, &'static str, Vec<(u16, String)>);
+
+    fn with_mock<T>(
+        routes: Vec<Route>,
+        f: impl AsyncFnOnce(&reqwest::Client, &Config) -> Result<T, OpnsenseError>,
+    ) -> (Result<T, OpnsenseError>, Vec<(String, String)>) {
+        let calls: Calls = Arc::default();
+        let log = calls.clone();
+        let hits: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(vec![0; routes.len()]));
+        let sink = Box::new(move |cap: &str, op: &str| {
+            assert_eq!(cap, "http.request");
+            let req: HttpRequest = plugin_toolkit::serde_json::from_str(op).unwrap();
+            log.lock()
+                .unwrap()
+                .push((req.method.clone(), req.url.clone()));
+            let i = routes
+                .iter()
+                .position(|(m, suffix, _)| *m == req.method && req.url.ends_with(suffix))
+                .unwrap_or_else(|| panic!("unexpected request {} {}", req.method, req.url));
+            let mut hits = hits.lock().unwrap();
+            let replies = &routes[i].2;
+            let (status, body) = &replies[hits[i].min(replies.len() - 1)];
+            hits[i] += 1;
+            Ok::<String, String>(
+                plugin_toolkit::serde_json::to_string(&HttpResponse {
+                    status: *status,
+                    headers: vec![],
+                    body: body.as_bytes().to_vec(),
+                })
+                .unwrap(),
+            )
+        });
+        let cfg = Config::new("https://10.0.0.1", "k", "s").insecure(true);
+        let result = plugin_toolkit::capsink::with_cap_sink(sink, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let client = cfg.build_client()?;
+                f(&client, &cfg).await
+            })
+        });
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    const NOW: u64 = 1_000_000;
+    const STALE_AT: u64 = NOW - 35 * 3600;
+
+    fn ok(v: Value) -> Vec<(u16, String)> {
+        vec![(200, v.to_string())]
+    }
+
+    fn denied() -> Vec<(u16, String)> {
+        vec![(403, String::new())]
+    }
+
+    fn show(handshake: u64) -> Value {
+        json!({"rows": [
+            {"type": "interface", "if": "wg4", "ifname": "PIA_Vancouver"},
+            {"type": "peer", "if": "wg4", "ifname": "PIA_Vancouver", "name": "pia",
+             "public-key": "pk", "endpoint": "140.228.21.128:1337", "latest-handshake": handshake},
+            {"type": "peer", "if": "wg1", "ifname": "Home", "name": "phone",
+             "public-key": "pk2", "endpoint": "(none)", "latest-handshake": NOW - 10},
+        ]})
+    }
+
+    fn servers() -> Value {
+        json!({"rows": [
+            {"uuid": "srv-4", "name": "PIA_Vancouver", "enabled": "1", "instance": "4", "interface": "wg4"},
+            {"uuid": "srv-1", "name": "Home", "enabled": "1", "instance": "1"},
+        ]})
+    }
+
+    fn gateways(monitor_disable: &str) -> Value {
+        json!({"rows": [
+            {"name": "WAN_DHCP", "interface": "wan", "if": "igb0", "gateway": "203.0.113.1",
+             "defaultgw": true, "upstream": true, "monitor_disable": "0", "monitor": "9.9.9.9", "disabled": false},
+            {"name": "WG_VANCOUVER_GW", "interface": "opt4", "if": "wg4", "gateway": "10.29.128.1",
+             "defaultgw": false, "upstream": false, "monitor_disable": monitor_disable, "monitor": "", "disabled": false},
+            {"name": "HOME_GW", "interface": "opt1", "if": "wg1", "gateway": "10.9.0.1",
+             "defaultgw": false, "upstream": false, "monitor_disable": "0", "monitor": "10.9.0.1", "disabled": false},
+        ]})
+    }
+
+    fn gateway_status() -> Value {
+        json!({"status": "ok", "items": [
+            {"name": "WAN_DHCP", "address": "203.0.113.1", "status": "none", "status_translated": "Online", "monitor": "9.9.9.9"},
+            {"name": "WG_VANCOUVER_GW", "address": "10.29.128.1", "status": "none", "status_translated": "Online", "monitor": "~"},
+            {"name": "HOME_GW", "address": "10.9.0.1", "status": "", "status_translated": "Online", "monitor": "10.9.0.1"},
+        ]})
+    }
+
+    fn rules() -> Value {
+        json!({"rows": [
+            {"uuid": "r1", "enabled": "1", "action": "pass", "source_net": "vpn_hosts_sweden",
+             "gateway": "WG_VANCOUVER_GW", "description": "downloads via PIA"},
+            {"uuid": "r2", "enabled": "0", "action": "pass", "source_net": "10.10.10.99",
+             "gateway": "WG_VANCOUVER_GW"},
+            {"uuid": "r3", "enabled": "1", "action": "pass", "source_net": "lan", "gateway": ""},
+        ]})
+    }
+
+    fn aliases() -> Value {
+        json!({"rows": [
+            {"name": "vpn_hosts_sweden", "type": "host", "content": "freyr_hosts\n10.10.10.16"},
+            {"name": "freyr_hosts", "type": "host", "content": "10.10.10.15"},
+        ]})
+    }
+
+    fn read_routes(handshake: u64, monitor_disable: &str) -> Vec<Route> {
+        vec![
+            ("GET", SHOW, ok(show(handshake))),
+            ("GET", SERVERS, ok(servers())),
+            ("GET", GATEWAYS, ok(gateways(monitor_disable))),
+            ("GET", GATEWAY_STATUS, ok(gateway_status())),
+            ("GET", RULES, ok(rules())),
+            ("GET", ALIASES, ok(aliases())),
+        ]
+    }
+
+    #[test]
+    fn health_names_stale_tunnel_its_gateway_and_stranded_hosts() {
+        let (r, calls) = with_mock(read_routes(STALE_AT, "1"), async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let h = r.unwrap();
+        assert!(calls.iter().all(|(m, _)| m == "GET"));
+        assert!(!h.healthy);
+        let wg4 = h.tunnels.iter().find(|t| t.device == "wg4").unwrap();
+        assert_eq!(wg4.instance.as_deref(), Some("PIA_Vancouver"));
+        assert_eq!(wg4.stale, Some(true));
+        assert_eq!(wg4.handshake_age_secs, Some(35 * 3600));
+        assert_eq!(wg4.peer_endpoints, ["140.228.21.128:1337"]);
+        assert_eq!(wg4.gateways.len(), 1);
+        assert_eq!(wg4.gateways[0].name, "WG_VANCOUVER_GW");
+        assert_eq!(wg4.gateways[0].status.as_deref(), Some("none"));
+        assert_eq!(wg4.routes.len(), 1);
+        assert_eq!(wg4.stranded_hosts, ["10.10.10.15", "10.10.10.16"]);
+
+        let wg1 = h.tunnels.iter().find(|t| t.device == "wg1").unwrap();
+        assert_eq!(wg1.stale, Some(false));
+        assert!(wg1.stranded_hosts.is_empty());
+
+        let kinds: Vec<(FindingKind, Option<&str>)> = h
+            .findings
+            .iter()
+            .map(|f| (f.kind, f.tunnel.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (FindingKind::StaleTunnel, Some("wg4")),
+                (FindingKind::GatewayUnmonitored, Some("wg4")),
+            ]
+        );
+        let stale = &h.findings[0].message;
+        assert!(stale.contains("10.10.10.15"), "{stale}");
+        let monitor = &h.findings[1].message;
+        assert!(
+            monitor.contains("monitoring disabled") && monitor.contains("Monitor IP"),
+            "{monitor}"
+        );
+    }
+
+    #[test]
+    fn monitored_gateway_has_no_monitor_finding() {
+        let gw = TunnelGateway {
+            name: "G".into(),
+            address: None,
+            interface: None,
+            default_route: false,
+            monitor_disabled: false,
+            monitor_ip: Some("10.29.0.1".into()),
+            status: Some("".into()),
+            status_translated: None,
+        };
+        assert!(monitor_finding("wg4", &gw).is_none());
+        let no_ip = TunnelGateway {
+            monitor_ip: None,
+            ..gw
+        };
+        let f = monitor_finding("wg4", &no_ip).unwrap();
+        assert!(f.message.contains("no monitor IP"), "{}", f.message);
+    }
+
+    #[test]
+    fn missing_privileges_are_findings_not_errors() {
+        let routes: Vec<Route> = vec![
+            ("GET", SHOW, denied()),
+            ("GET", SERVERS, ok(servers())),
+            ("GET", GATEWAYS, denied()),
+            ("GET", GATEWAY_STATUS, denied()),
+            ("GET", RULES, vec![(404, String::new())]),
+            ("GET", ALIASES, ok(aliases())),
+        ];
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let h = r.unwrap();
+        let privs: Vec<&str> = h
+            .findings
+            .iter()
+            .filter_map(|f| f.privilege.as_deref())
+            .collect();
+        assert_eq!(
+            privs,
+            [
+                "System: Gateways",
+                "VPN: WireGuard: Status",
+                "System: Gateways"
+            ]
+        );
+        assert!(
+            h.findings
+                .iter()
+                .any(|f| f.kind == FindingKind::EndpointUnavailable)
+        );
+        let wg4 = h.tunnels.iter().find(|t| t.device == "wg4").unwrap();
+        assert_eq!(wg4.stale, None);
+        assert!(!h.healthy);
+    }
+
+    #[test]
+    fn rule_gateway_matches_name_or_labelled_name() {
+        assert!(rule_uses_gateway("WG_GW", "WG_GW"));
+        assert!(rule_uses_gateway("WG_GW - 10.0.0.1", "WG_GW"));
+        assert!(!rule_uses_gateway("WG_GW2", "WG_GW"));
+    }
+
+    fn heal_with(
+        routes: Vec<Route>,
+        tunnel: Option<&str>,
+    ) -> (Result<VpnHealReport, OpnsenseError>, Vec<(String, String)>) {
+        let now = || NOW;
+        with_mock(routes, async |c, cfg| {
+            let opts = HealOptions {
+                tunnel,
+                stale_after_secs: 180,
+                settle: Duration::ZERO,
+                now: &now,
+            };
+            heal_vpn(c, cfg, &opts).await
+        })
+    }
+
+    fn posts(calls: &[(String, String)]) -> Vec<String> {
+        calls
+            .iter()
+            .filter(|(m, _)| m == "POST")
+            .map(|(_, u)| u.trim_start_matches("https://10.0.0.1/api/").to_string())
+            .collect()
+    }
+
+    fn reply(result: &str) -> Vec<(u16, String)> {
+        ok(json!({"result": result}))
+    }
+
+    #[test]
+    fn heal_stops_after_reconfigure_when_handshake_recovers() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[0].2 = vec![
+            (200, show(STALE_AT).to_string()),
+            (200, show(NOW - 5).to_string()),
+        ];
+        routes.push(("POST", "wireguard/service/reconfigure", reply("ok")));
+        let (r, calls) = heal_with(routes, None);
+        let r = r.unwrap();
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        assert_eq!(r.tunnels.len(), 1);
+        assert!(r.tunnels[0].healed);
+        assert_eq!(r.tunnels[0].handshake_age_secs_after, Some(5));
+        assert_eq!(r.tunnels[0].needs_shell, None);
+    }
+
+    #[test]
+    fn heal_bounces_the_instance_then_enables_the_pia_cron_job() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", reply("Disabled")),
+            ("POST", "toggle_server/srv-4/1", reply("Enabled")),
+            (
+                "GET",
+                CRON_JOBS,
+                ok(json!({"rows": [
+                    {"uuid": "c1", "enabled": "0", "command": "PIA WireGuard monitor", "description": "pia"},
+                    {"uuid": "c2", "enabled": "1", "command": "Firmware update check"},
+                ]})),
+            ),
+            ("POST", "cron/settings/toggle_job/c1/1", reply("Enabled")),
+            ("POST", "cron/service/reconfigure", reply("ok")),
+        ]);
+        let (r, calls) = heal_with(routes, Some("PIA_Vancouver"));
+        let r = r.unwrap();
+        assert_eq!(
+            posts(&calls),
+            [
+                "wireguard/service/reconfigure",
+                "wireguard/server/toggle_server/srv-4/0",
+                "wireguard/service/reconfigure",
+                "wireguard/server/toggle_server/srv-4/1",
+                "wireguard/service/reconfigure",
+                "cron/settings/toggle_job/c1/1",
+                "cron/service/reconfigure",
+            ]
+        );
+        let t = &r.tunnels[0];
+        assert!(!t.healed);
+        assert_eq!(t.needs_shell, None);
+    }
+
+    #[test]
+    fn heal_reports_shell_needed_when_the_pia_cron_job_already_runs() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", denied()),
+            (
+                "GET",
+                CRON_JOBS,
+                ok(json!({"rows": [{"uuid": "c1", "enabled": "1", "command": "piawireguard monitor"}]})),
+            ),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let t = &r.unwrap().tunnels[0];
+        assert_eq!(
+            posts(&calls),
+            [
+                "wireguard/service/reconfigure",
+                "wireguard/server/toggle_server/srv-4/0"
+            ]
+        );
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.result.contains("VPN: WireGuard: Configuration"))
+        );
+        let shell = t.needs_shell.as_deref().unwrap();
+        assert!(shell.contains("/conf/PIAWireguard.py"), "{shell}");
+    }
+
+    #[test]
+    fn heal_re_enables_the_instance_when_the_bounce_fails() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            (
+                "POST",
+                "wireguard/service/reconfigure",
+                vec![(200, r#"{"result":"ok"}"#.into()), (500, String::new())],
+            ),
+            ("POST", "toggle_server/srv-4/0", reply("Disabled")),
+            ("POST", "toggle_server/srv-4/1", reply("Enabled")),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        assert!(r.is_err());
+        assert_eq!(
+            posts(&calls).last().map(String::as_str),
+            Some("wireguard/service/reconfigure")
+        );
+        assert!(posts(&calls).contains(&"wireguard/server/toggle_server/srv-4/1".to_string()));
+    }
+
+    #[test]
+    fn heal_never_bounces_a_default_route_tunnel() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut gw = gateways("1");
+        gw["rows"][1]["upstream"] = json!(true);
+        routes[2].2 = ok(gw);
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("GET", CRON_JOBS, ok(json!({"rows": []}))),
+        ]);
+        let (r, calls) = heal_with(routes, None);
+        let t = &r.unwrap().tunnels[0];
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        assert!(t.steps.iter().any(|s| s.result.contains("default route")));
+        assert!(t.needs_shell.as_deref().unwrap().contains("no cron job"));
+    }
+
+    #[test]
+    fn heal_skips_fresh_tunnels_and_rejects_unknown_ones() {
+        let (r, calls) = heal_with(read_routes(NOW - 5, "0"), None);
+        assert!(r.unwrap().tunnels.is_empty());
+        assert!(posts(&calls).is_empty());
+        let (r, _) = heal_with(read_routes(NOW - 5, "0"), Some("wg9"));
+        assert!(matches!(r, Err(OpnsenseError::NotFound { .. })));
+    }
+}

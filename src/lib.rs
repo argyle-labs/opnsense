@@ -20,6 +20,7 @@ pub mod authz;
 pub mod nat;
 pub mod plan;
 pub mod tools;
+pub mod vpn;
 
 use plugin_toolkit::clap;
 use plugin_toolkit::reqwest;
@@ -351,7 +352,12 @@ fn transport(e: impl std::fmt::Display) -> OpnsenseError {
 pub const PRIVILEGES: &[(&str, &str)] = &[
     ("unbound/", "Services: Unbound"),
     ("kea/", "Services: DHCP: Kea(v4)"),
+    ("wireguard/server/", "VPN: WireGuard: Configuration"),
     ("wireguard/", "VPN: WireGuard: Status"),
+    ("routing/settings/", "System: Gateways"),
+    ("routes/gateway/status", "System: Gateways"),
+    ("firewall/filter/", "Firewall: Rules [new]"),
+    ("cron/", "System: Settings: Cron"),
     ("diagnostics/netflow/", "Diagnostics: Netflow configuration"),
     ("diagnostics/interface/", UNKNOWN_PRIVILEGE),
     ("core/service/", "Status: Services"),
@@ -1179,6 +1185,25 @@ pub const PRIVILEGE_PROBES: &[(&str, &str)] = &[
         "core/service/search?searchPhrase=flowd&rowCount=-1",
     ),
     ("opnsense.pia.forwarded_port", "firewall/alias/searchItem"),
+    ("opnsense.vpn.health", "wireguard/service/show"),
+    (
+        "opnsense.vpn.health",
+        "wireguard/server/search_server?current=1&rowCount=-1",
+    ),
+    (
+        "opnsense.vpn.health",
+        "routing/settings/search_gateway?current=1&rowCount=-1",
+    ),
+    ("opnsense.vpn.health", "routes/gateway/status"),
+    (
+        "opnsense.vpn.health",
+        "firewall/filter/search_rule?current=1&rowCount=-1",
+    ),
+    ("opnsense.vpn.health", "firewall/alias/searchItem"),
+    (
+        "opnsense.vpn.heal",
+        "cron/settings/search_jobs?current=1&rowCount=-1",
+    ),
     (
         "opnsense.nat.forward.list",
         "firewall/d_nat/search_rule?current=1&rowCount=-1",
@@ -1706,6 +1731,10 @@ mod tests {
             "core/service/restart/flowd",
             "firewall/alias/getItem/x",
             "firewall/d_nat/apply",
+            "wireguard/service/reconfigure",
+            "wireguard/server/toggle_server/x/0",
+            "cron/settings/toggle_job/x/1",
+            "cron/service/reconfigure",
         ] {
             assert!(required_privilege(&cfg.api_url(path)).is_some(), "{path}");
         }
@@ -1780,6 +1809,10 @@ mod tests {
                 "Diagnostics: Netflow configuration",
                 "Status: Services",
                 "Firewall: Aliases",
+                "VPN: WireGuard: Configuration",
+                "System: Gateways",
+                "Firewall: Rules [new]",
+                "System: Settings: Cron",
                 UNKNOWN_PRIVILEGE,
             ]
         );
