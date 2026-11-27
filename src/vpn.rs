@@ -510,12 +510,19 @@ pub struct TunnelHeal {
     pub handshake_age_secs_after: Option<u64>,
     /// What remains when the API has no further fix; the operator needs a shell.
     pub needs_shell: Option<String>,
+    /// Why healing this tunnel stopped early; `steps` holds everything sent first.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VpnHealReport {
     pub before: VpnHealth,
     pub tunnels: Vec<TunnelHeal>,
+    /// Re-read after healing; `None` when nothing was healed or the re-read failed.
+    pub after: Option<VpnHealth>,
+    pub after_error: Option<String>,
+    /// Any tunnel recorded an `error`.
+    pub failed: bool,
 }
 
 pub struct HealOptions<'a> {
@@ -740,10 +747,30 @@ impl Healer<'_> {
         ))
     }
 
-    async fn heal(&mut self, t: &VpnTunnel) -> Result<TunnelHeal, OpnsenseError> {
+    async fn heal(&mut self, t: &VpnTunnel) -> TunnelHeal {
         let mut after = None;
+        let (needs_shell, error) = match self.try_heal(t, &mut after).await {
+            Ok(n) => (n, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        TunnelHeal {
+            device: t.device.clone(),
+            instance: t.instance.clone(),
+            steps: std::mem::take(&mut self.steps),
+            healed: error.is_none() && after.is_some(),
+            handshake_age_secs_after: after,
+            needs_shell,
+            error,
+        }
+    }
+
+    async fn try_heal(
+        &mut self,
+        t: &VpnTunnel,
+        after: &mut Option<u64>,
+    ) -> Result<Option<String>, OpnsenseError> {
         if self.reconfigure().await? {
-            after = self.recheck(&t.device).await?;
+            *after = self.recheck(&t.device).await?;
         }
         if after.is_none() {
             let bounce = "wireguard/server/toggle_server";
@@ -759,23 +786,15 @@ impl Healer<'_> {
                         .bounce(uuid, t.instance.as_deref().unwrap_or(&t.device))
                         .await?
                     {
-                        after = self.recheck(&t.device).await?;
+                        *after = self.recheck(&t.device).await?;
                     }
                 }
             }
         }
-        let needs_shell = match after {
-            Some(_) => None,
-            None => self.pia_cron(t).await?,
-        };
-        Ok(TunnelHeal {
-            device: t.device.clone(),
-            instance: t.instance.clone(),
-            steps: std::mem::take(&mut self.steps),
-            healed: after.is_some(),
-            handshake_age_secs_after: after,
-            needs_shell,
-        })
+        match after {
+            Some(_) => Ok(None),
+            None => self.pia_cron(t).await,
+        }
     }
 }
 
@@ -856,9 +875,24 @@ pub async fn heal_vpn(
     };
     let mut tunnels = Vec::new();
     for t in &targets {
-        tunnels.push(healer.heal(t).await?);
+        tunnels.push(healer.heal(t).await);
     }
-    Ok(VpnHealReport { before, tunnels })
+    let (after, after_error) = if targets.is_empty() {
+        (None, None)
+    } else {
+        match read_vpn_health(client, cfg, opts.stale_after_secs, (opts.now)()).await {
+            Ok(h) => (Some(h), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    };
+    let failed = tunnels.iter().any(|t| t.error.is_some());
+    Ok(VpnHealReport {
+        before,
+        tunnels,
+        after,
+        after_error,
+        failed,
+    })
 }
 
 #[cfg(test)]
@@ -1272,6 +1306,73 @@ mod tests {
         assert!(shell.contains("/conf/PIAWireguard.py"), "{shell}");
     }
 
+    fn heal_error(r: Result<VpnHealReport, OpnsenseError>) -> String {
+        let r = r.unwrap();
+        assert!(r.failed);
+        let t = &r.tunnels[0];
+        assert!(!t.healed);
+        t.error.clone().unwrap()
+    }
+
+    #[test]
+    fn heal_continues_to_the_next_tunnel_when_a_bounce_fails() {
+        let two = |h4: u64, h5: u64| {
+            let mut v = show(h4);
+            let rows = v["rows"].as_array_mut().unwrap();
+            rows.push(json!({"type": "interface", "if": "wg5", "ifname": "PIA_Toronto"}));
+            rows.push(
+                json!({"type": "peer", "if": "wg5", "ifname": "PIA_Toronto", "name": "pia5",
+                "public-key": "pk5", "endpoint": "140.228.21.129:1337", "latest-handshake": h5}),
+            );
+            (200, v.to_string())
+        };
+        let mut srv = servers();
+        srv["rows"].as_array_mut().unwrap().push(json!(
+            {"uuid": "srv-5", "name": "PIA_Toronto", "enabled": "1", "instance": "5", "interface": "wg5"}
+        ));
+        let mut gw = gateways("1");
+        gw["rows"].as_array_mut().unwrap().push(json!(
+            {"name": "WG_TORONTO_GW", "interface": "opt5", "if": "wg5", "gateway": "10.29.129.1",
+             "defaultgw": false, "upstream": false, "monitor_disable": "1", "monitor": "", "disabled": false}
+        ));
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[0].2 = vec![
+            two(STALE_AT, STALE_AT),
+            two(STALE_AT, STALE_AT),
+            two(STALE_AT, STALE_AT),
+            two(STALE_AT, NOW - 5),
+        ];
+        routes[1].2 = ok(srv);
+        routes[2].2 = ok(gw);
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", reply("Disabled")),
+            ("POST", "toggle_server/srv-4/1", reply("failed")),
+            ("POST", "toggle_server/srv-5/0", reply("Disabled")),
+            ("POST", "toggle_server/srv-5/1", reply("Enabled")),
+        ]);
+        let (r, _) = heal_with(routes, None);
+        let r = r.unwrap();
+        assert!(r.failed);
+        assert!(r.after.is_some());
+        let [wg4, wg5] = &r.tunnels[..] else {
+            panic!("{:?}", r.tunnels)
+        };
+        assert_eq!(wg4.device, "wg4");
+        assert!(!wg4.healed);
+        let e = wg4.error.as_deref().unwrap();
+        assert!(e.contains("srv-4"), "{e}");
+        let actions: Vec<&str> = wg4.steps.iter().map(|s| s.action.as_str()).collect();
+        assert!(actions.contains(&"disable instance"), "{actions:?}");
+        assert!(
+            actions.contains(&"re-enable instance (rescue)"),
+            "{actions:?}"
+        );
+        assert_eq!(wg5.device, "wg5");
+        assert!(wg5.healed, "{wg5:?}");
+        assert!(wg5.error.is_none());
+    }
+
     #[test]
     fn heal_re_enables_the_instance_when_the_bounce_fails() {
         let mut routes = read_routes(STALE_AT, "1");
@@ -1285,7 +1386,7 @@ mod tests {
             ("POST", "toggle_server/srv-4/1", reply("Enabled")),
         ]);
         let (r, calls) = heal_with(routes, Some("wg4"));
-        assert!(r.is_err());
+        heal_error(r);
         assert_eq!(
             posts(&calls).last().map(String::as_str),
             Some("wireguard/service/reconfigure")
@@ -1307,7 +1408,7 @@ mod tests {
                 ("POST", "toggle_server/srv-4/1", reply("Enabled")),
             ]);
             let (r, calls) = heal_with(routes, Some("wg4"));
-            let e = r.unwrap_err().to_string();
+            let e = heal_error(r);
             assert!(e.contains("was re-enabled"), "{e}");
             assert_eq!(
                 posts(&calls),
@@ -1330,7 +1431,7 @@ mod tests {
             ("POST", "toggle_server/srv-4/1", vec![(500, String::new())]),
         ]);
         let (r, _) = heal_with(routes, Some("wg4"));
-        let e = r.unwrap_err().to_string();
+        let e = heal_error(r);
         assert!(e.contains("may be left disabled"), "{e}");
         assert!(e.contains("srv-4"), "{e}");
     }
