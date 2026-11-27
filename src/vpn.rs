@@ -102,8 +102,8 @@ pub struct VpnTunnel {
     pub routes: Vec<PolicyRoute>,
     /// Hosts policy-routed into this tunnel while it is stale.
     pub stranded_hosts: Vec<String>,
-    /// Routes via a gateway group while this tunnel is stale; `gateway` is the
-    /// group name. Group membership is not readable over the API.
+    /// Group routes from `VpnHealth::possible_group_routes` whose group name shares
+    /// a token with this tunnel's gateway, instance or device name.
     pub possibly_stranded: Vec<PolicyRoute>,
     /// Why heal must not bounce this instance; `None` when bouncing is safe.
     pub bounce_refused: Option<String>,
@@ -114,6 +114,9 @@ pub struct VpnHealth {
     pub stale_after_secs: u64,
     pub tunnels: Vec<VpnTunnel>,
     pub findings: Vec<VpnFinding>,
+    /// Routes via a gateway group while any outbound tunnel is stale; `gateway`
+    /// is the group name. Group membership is not readable over the API.
+    pub possible_group_routes: Vec<PolicyRoute>,
     pub healthy: bool,
 }
 
@@ -354,6 +357,18 @@ fn group_gateways(rules: &[Value], known: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn name_tokens(name: &str) -> BTreeSet<String> {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "gw" | "wg" | "vpn"))
+        .collect()
+}
+
+fn group_relates(group: &str, names: &[&str]) -> bool {
+    let group = name_tokens(group);
+    names.iter().any(|n| !name_tokens(n).is_disjoint(&group))
+}
+
 fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String> {
     let Some(known) = views.gateways.as_ref() else {
         return Some(
@@ -424,6 +439,10 @@ pub fn vpn_health(
         .as_ref()
         .map(|g| group_gateways(rules, g))
         .unwrap_or_default();
+    let group_routes: Vec<PolicyRoute> = groups
+        .iter()
+        .flat_map(|g| policy_routes(rules, aliases, g))
+        .collect();
 
     let tunnels: Vec<VpnTunnel> = devices
         .into_iter()
@@ -472,17 +491,22 @@ pub fn vpn_health(
             } else {
                 Vec::new()
             };
+            let instance = server.and_then(|s| value_str(s, "name"));
             let possibly_stranded = if stale == Some(true) && role == TunnelRole::Outbound {
-                groups
+                let mut names: Vec<&str> = gateways.iter().map(|g| g.name.as_str()).collect();
+                names.push(&device);
+                names.extend(instance.as_deref());
+                group_routes
                     .iter()
-                    .flat_map(|g| policy_routes(rules, aliases, g))
+                    .filter(|r| group_relates(&r.gateway, &names))
+                    .cloned()
                     .collect()
             } else {
                 Vec::new()
             };
             let bounce_refused = bounce_refusal(&views, &gateways);
             VpnTunnel {
-                instance: server.and_then(|s| value_str(s, "name")),
+                instance,
                 uuid: server.and_then(|s| value_str(s, "uuid")),
                 enabled,
                 role,
@@ -536,11 +560,36 @@ pub fn vpn_health(
                 .filter_map(|g| monitor_finding(&t.device, g)),
         );
     }
+    let any_stale_outbound = tunnels
+        .iter()
+        .any(|t| t.stale == Some(true) && t.role == TunnelRole::Outbound);
+    let possible_group_routes = if any_stale_outbound {
+        group_routes
+    } else {
+        Vec::new()
+    };
+    if !possible_group_routes.is_empty() {
+        let routes: Vec<String> = possible_group_routes
+            .iter()
+            .map(|r| format!("{} via group {}", r.hosts.join(", "), r.gateway))
+            .collect();
+        findings.push(VpnFinding {
+            kind: FindingKind::StaleTunnel,
+            tunnel: None,
+            message: format!(
+                "a tunnel is stale and gateway-group membership is not readable over the API, so these routes may be stranded: {}",
+                routes.join("; ")
+            ),
+            endpoint: None,
+            privilege: None,
+        });
+    }
     let healthy = findings.is_empty();
     VpnHealth {
         stale_after_secs,
         tunnels,
         findings,
+        possible_group_routes,
         healthy,
     }
 }
@@ -1379,6 +1428,68 @@ mod tests {
         );
         let wg1 = h.tunnels.iter().find(|t| t.device == "wg1").unwrap();
         assert!(wg1.possibly_stranded.is_empty());
+        assert_eq!(h.possible_group_routes.len(), 1);
+    }
+
+    fn two_stale_tunnels(group: &str) -> VpnHealth {
+        let mut routes = read_routes(STALE_AT, "0");
+        let mut sh = show(STALE_AT);
+        sh["rows"].as_array_mut().unwrap().push(json!(
+            {"type": "peer", "if": "wg7", "ifname": "Mullvad_Oslo", "name": "mv",
+             "public-key": "pk7", "endpoint": "198.51.100.7:51820", "latest-handshake": STALE_AT}
+        ));
+        routes[0].2 = ok(sh);
+        let mut sv = servers();
+        sv["rows"].as_array_mut().unwrap().push(json!(
+            {"uuid": "srv-7", "name": "Mullvad_Oslo", "enabled": "1", "instance": "7", "interface": "wg7"}
+        ));
+        routes[1].2 = ok(sv);
+        let mut gw = gateways("0");
+        gw["rows"].as_array_mut().unwrap().push(json!(
+            {"name": "WG_OSLO_GW", "interface": "opt7", "if": "wg7", "gateway": "10.64.0.1",
+             "defaultgw": false, "upstream": false, "monitor_disable": "0", "monitor": "10.64.0.1", "disabled": false}
+        ));
+        routes[2].2 = ok(gw);
+        let mut ru = rules();
+        ru["rows"][2]["gateway"] = json!(group);
+        ru["rows"][2]["source_net"] = json!("10.10.10.20");
+        routes[4].2 = ok(ru);
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        r.unwrap()
+    }
+
+    fn group_findings(h: &VpnHealth) -> usize {
+        h.findings
+            .iter()
+            .filter(|f| f.tunnel.is_none() && f.message.contains("via group"))
+            .count()
+    }
+
+    #[test]
+    fn unrelated_group_is_reported_once_at_health_level() {
+        let h = two_stale_tunnels("BACKUP_LINKS");
+        let stale: Vec<&VpnTunnel> = h.tunnels.iter().filter(|t| t.stale == Some(true)).collect();
+        assert_eq!(stale.len(), 2);
+        assert!(stale.iter().all(|t| t.possibly_stranded.is_empty()));
+        assert_eq!(h.possible_group_routes.len(), 1);
+        assert_eq!(group_findings(&h), 1);
+        assert!(
+            !h.findings
+                .iter()
+                .any(|f| f.tunnel.is_some() && f.message.contains("BACKUP_LINKS"))
+        );
+    }
+
+    #[test]
+    fn related_group_is_listed_on_its_tunnel_only() {
+        let h = two_stale_tunnels("OSLO_FAILOVER");
+        let wg7 = h.tunnels.iter().find(|t| t.device == "wg7").unwrap();
+        assert_eq!(wg7.possibly_stranded.len(), 1);
+        assert_eq!(wg7.possibly_stranded[0].gateway, "OSLO_FAILOVER");
+        assert!(wg4(&h).possibly_stranded.is_empty());
+        assert_eq!(group_findings(&h), 1);
     }
 
     #[test]
