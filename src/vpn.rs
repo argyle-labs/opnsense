@@ -545,19 +545,30 @@ struct Healer<'a> {
 
 impl Healer<'_> {
     /// POST `path`; a 403 is recorded as a denied step and returns `false`.
+    /// OPNsense reports some failures as HTTP 200 with `"result":"failed"` or a
+    /// non-ok `"status"`; those are recorded and returned as errors.
     async fn post(&mut self, action: &str, path: &str) -> Result<bool, OpnsenseError> {
         let endpoint = format!("/api/{path}");
         match post_json(self.client, &self.cfg.api_url(path), &json!({})).await {
             Ok(v) => {
+                let field = |k| v.get(k).and_then(Value::as_str);
+                let failed = field("result").is_some_and(|r| r.eq_ignore_ascii_case("failed"))
+                    || field("status").is_some_and(|s| !s.eq_ignore_ascii_case("ok"));
+                let result = field("result")
+                    .or(field("status"))
+                    .unwrap_or("ok")
+                    .to_string();
                 self.steps.push(VpnHealStep {
                     action: action.to_string(),
-                    endpoint,
-                    result: v
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ok")
-                        .to_string(),
+                    endpoint: endpoint.clone(),
+                    result: result.clone(),
                 });
+                if failed {
+                    return Err(OpnsenseError::Rejected {
+                        result,
+                        body: format!("{action} ({endpoint})"),
+                    });
+                }
                 Ok(true)
             }
             Err(e @ OpnsenseError::Forbidden { .. }) => {
@@ -613,24 +624,10 @@ impl Healer<'_> {
         Ok(applied)
     }
 
-    /// [`Self::post`], but a `"result":"failed"` reply is an error.
-    async fn post_ok(&mut self, action: &str, path: &str) -> Result<bool, OpnsenseError> {
-        let sent = self.post(action, path).await?;
-        match self.steps.last() {
-            Some(s) if sent && s.result.eq_ignore_ascii_case("failed") => {
-                Err(OpnsenseError::Rejected {
-                    result: s.result.clone(),
-                    body: format!("{action} ({})", s.endpoint),
-                })
-            }
-            _ => Ok(sent),
-        }
-    }
-
     /// A rescue POST; any error is recorded as a step instead of returned.
     async fn rescue(&mut self, action: &str, path: &str) -> bool {
         let before = self.steps.len();
-        match self.post_ok(action, path).await {
+        match self.post(action, path).await {
             Ok(sent) => sent,
             Err(e) => {
                 if self.steps.len() == before {
@@ -651,20 +648,20 @@ impl Healer<'_> {
         let off = format!("wireguard/server/toggle_server/{uuid}/0");
         let on = format!("wireguard/server/toggle_server/{uuid}/1");
         let rest = async {
-            if !self.post_ok("disable instance", &off).await? {
+            if !self.post("disable instance", &off).await? {
                 return Ok(None);
             }
             if !self
-                .post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .post("reconfigure WireGuard", "wireguard/service/reconfigure")
                 .await?
             {
                 return Ok(Some(Some("reconfigure denied after disable")));
             }
-            if !self.post_ok("enable instance", &on).await? {
+            if !self.post("enable instance", &on).await? {
                 return Ok(Some(Some("enable denied")));
             }
             if !self
-                .post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .post("reconfigure WireGuard", "wireguard/service/reconfigure")
                 .await?
             {
                 return Ok(Some(Some("reconfigure denied after enable")));
@@ -1406,6 +1403,48 @@ mod tests {
             ["cron/settings/toggle_job/c1/1", "cron/service/reconfigure"]
         );
         assert_eq!(r.tunnels[0].needs_shell, None);
+    }
+
+    #[test]
+    fn heal_records_a_failed_cron_enable_as_a_failed_step() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", denied()),
+            (
+                "GET",
+                CRON_JOBS,
+                ok(json!({"rows": [{"uuid": "c1", "enabled": "0", "command": "/conf/PIAWireguard.py"}]})),
+            ),
+            ("POST", "cron/settings/toggle_job/c1/1", reply("failed")),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let t = &r.unwrap().tunnels[0];
+        assert_eq!(cron_posts(&calls), ["cron/settings/toggle_job/c1/1"]);
+        assert_eq!(t.steps.last().unwrap().result, "failed");
+        assert!(!t.healed);
+        assert!(
+            t.error
+                .as_deref()
+                .unwrap()
+                .contains("enable PIAWireguard cron job")
+        );
+    }
+
+    #[test]
+    fn heal_treats_a_failed_reconfigure_status_as_not_applied() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.push((
+            "POST",
+            "wireguard/service/reconfigure",
+            ok(json!({"status": "failed"})),
+        ));
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let t = &r.unwrap().tunnels[0];
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        assert_eq!(t.steps.last().unwrap().result, "failed");
+        assert!(!t.healed);
+        assert!(t.error.is_some());
     }
 
     #[test]
