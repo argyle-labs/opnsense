@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Config, OpnsenseError, SearchResult, alias_content_entries, get_json, post_json, truthy,
-    value_str, value_u64,
+    Config, OpnsenseError, SearchResult, WG_DEVICE_KEYS, alias_content_entries, get_json,
+    post_json, truthy, value_str, value_u64,
 };
 
 const SHOW: &str = "wireguard/service/show";
@@ -205,12 +205,21 @@ fn server_device(row: &Value) -> Option<String> {
     value_str(row, "interface").or_else(|| value_str(row, "instance").map(|i| format!("wg{i}")))
 }
 
-/// Freshest handshake and the endpoints of `device`'s peers in `show` rows.
-fn device_handshake(show: &[Value], device: &str) -> (Option<u64>, Vec<String>) {
-    let peers = show.iter().filter(|r| {
-        r.get("type").and_then(Value::as_str) == Some("peer")
-            && value_str(r, "if").as_deref() == Some(device)
-    });
+/// Freshest handshake and the endpoints of `device`'s peers in `show` rows;
+/// `None` when `show` has no peer rows for `device`.
+fn device_handshake(show: &[Value], device: &str) -> Option<(Option<u64>, Vec<String>)> {
+    let peers: Vec<&Value> = show
+        .iter()
+        .filter(|r| {
+            r.get("type").and_then(Value::as_str) == Some("peer")
+                && WG_DEVICE_KEYS
+                    .iter()
+                    .any(|k| value_str(r, k).as_deref() == Some(device))
+        })
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
     let mut latest = None;
     let mut endpoints = Vec::new();
     for p in peers {
@@ -221,7 +230,7 @@ fn device_handshake(show: &[Value], device: &str) -> (Option<u64>, Vec<String>) 
             endpoints.push(e);
         }
     }
-    (latest, endpoints)
+    Some((latest, endpoints))
 }
 
 fn is_stale(latest: Option<u64>, now: u64, stale_after_secs: u64) -> bool {
@@ -380,11 +389,12 @@ pub fn vpn_health(
                 .flatten()
                 .find(|r| server_device(r).as_deref() == Some(device.as_str()));
             let enabled = server.is_none_or(|s| s.get("enabled").is_none_or(truthy));
-            let (latest_handshake, peer_endpoints) = views
+            let handshake = views
                 .show
                 .as_deref()
-                .map(|show| device_handshake(show, &device))
-                .unwrap_or_default();
+                .and_then(|show| device_handshake(show, &device));
+            let peers_known = handshake.is_some();
+            let (latest_handshake, peer_endpoints) = handshake.unwrap_or_default();
             let gateways: Vec<TunnelGateway> = views
                 .gateways
                 .iter()
@@ -398,7 +408,7 @@ pub fn vpn_health(
                 (Some(_), true) => TunnelRole::Inbound,
                 (Some(_), false) => TunnelRole::Outbound,
             };
-            let stale = views.show.as_ref().map(|_| {
+            let stale = peers_known.then(|| {
                 role != TunnelRole::Inbound
                     && enabled
                     && is_stale(latest_handshake, now, stale_after_secs)
@@ -567,7 +577,7 @@ impl Healer<'_> {
             plugin_toolkit::time::sleep(self.opts.settle).await;
         }
         let show: SearchResult<Value> = get_json(self.client, &self.cfg.api_url(SHOW)).await?;
-        let (latest, _) = device_handshake(&show.rows, device);
+        let latest = device_handshake(&show.rows, device).and_then(|(t, _)| t);
         let now = (self.opts.now)();
         self.steps.push(VpnHealStep {
             action: "re-check handshake".to_string(),
@@ -1051,6 +1061,62 @@ mod tests {
         let wg4 = h.tunnels.iter().find(|t| t.device == "wg4").unwrap();
         assert_eq!(wg4.stale, None);
         assert!(!h.healthy);
+    }
+
+    fn health_with_show(rows: Value) -> VpnHealth {
+        let mut routes = read_routes(STALE_AT, "0");
+        routes[0].2 = ok(json!({ "rows": rows }));
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        r.unwrap()
+    }
+
+    fn wg4(h: &VpnHealth) -> &VpnTunnel {
+        h.tunnels.iter().find(|t| t.device == "wg4").unwrap()
+    }
+
+    #[test]
+    fn ifname_only_peer_rows_give_a_fresh_tunnel() {
+        let h = health_with_show(json!([
+            {"type": "peer", "ifname": "wg4", "name": "pia", "public-key": "pk",
+             "endpoint": "140.228.21.128:1337", "latest-handshake": NOW - 30},
+        ]));
+        let t = wg4(&h);
+        assert_eq!(t.stale, Some(false));
+        assert_eq!(t.handshake_age_secs, Some(30));
+        assert_eq!(t.peer_endpoints, ["140.228.21.128:1337"]);
+    }
+
+    #[test]
+    fn device_without_peer_rows_has_unknown_staleness() {
+        let h = health_with_show(json!([
+            {"type": "peer", "if": "wg1", "name": "phone", "public-key": "pk2",
+             "endpoint": "(none)", "latest-handshake": NOW - 10},
+        ]));
+        assert_eq!(wg4(&h).stale, None);
+        assert!(wg4(&h).stranded_hosts.is_empty());
+    }
+
+    #[test]
+    fn peers_with_zero_or_missing_handshake_are_stale() {
+        for peer in [
+            json!({"type": "peer", "if": "wg4", "name": "pia", "public-key": "pk", "latest-handshake": 0}),
+            json!({"type": "peer", "if": "wg4", "name": "pia", "public-key": "pk"}),
+        ] {
+            let h = health_with_show(json!([peer]));
+            assert_eq!(wg4(&h).stale, Some(true));
+            assert_eq!(wg4(&h).latest_handshake, None);
+        }
+    }
+
+    #[test]
+    fn heal_sends_nothing_for_a_device_without_peer_rows() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[0].2 = ok(json!({"rows": []}));
+        let (r, calls) = heal_with(routes, None);
+        r.unwrap();
+        assert!(posts(&calls).is_empty());
     }
 
     #[test]

@@ -985,6 +985,9 @@ fn value_u64(row: &Value, key: &str) -> Option<u64> {
     }
 }
 
+/// `wireguard/service/show` rows name their device in `ifname` or `if`, depending on release.
+pub(crate) const WG_DEVICE_KEYS: [&str; 2] = ["ifname", "if"];
+
 pub fn handshake_report(
     rows: &[Value],
     now: u64,
@@ -997,8 +1000,9 @@ pub fn handshake_report(
             let latest_handshake = value_u64(r, "latest-handshake").filter(|t| *t > 0);
             let handshake_age_secs = latest_handshake.map(|t| now.saturating_sub(t));
             WireguardPeerHandshake {
-                interface: value_str(r, "ifname")
-                    .or_else(|| value_str(r, "if"))
+                interface: WG_DEVICE_KEYS
+                    .iter()
+                    .find_map(|k| value_str(r, k))
                     .unwrap_or_default(),
                 peer: value_str(r, "name").unwrap_or_default(),
                 public_key: value_str(r, "public-key").unwrap_or_default(),
