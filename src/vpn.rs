@@ -653,8 +653,8 @@ impl Healer<'_> {
         });
     }
 
-    /// Wait the settle window, then return the device's handshake age if fresh.
-    async fn recheck(&mut self, device: &str) -> Result<Option<u64>, OpnsenseError> {
+    /// Wait the settle window, then measure the device's handshake.
+    async fn recheck(&mut self, device: &str) -> Result<Recheck, OpnsenseError> {
         if !self.opts.settle.is_zero() {
             plugin_toolkit::time::sleep(self.opts.settle).await;
         }
@@ -668,7 +668,7 @@ impl Healer<'_> {
                 });
                 self.error
                     .get_or_insert_with(|| format!("re-check handshake denied: {e}"));
-                return Ok(None);
+                return Ok(Recheck::Unknown);
             }
             Err(e) => return Err(e),
         };
@@ -683,7 +683,7 @@ impl Healer<'_> {
         });
         Ok(latest
             .filter(|_| !is_stale(latest, now, self.opts.stale_after_secs))
-            .map(|t| now.saturating_sub(t)))
+            .map_or(Recheck::Stale, |t| Recheck::Fresh(now.saturating_sub(t))))
     }
 
     /// Sent once per heal run: `wireguard configure` only restarts instances
@@ -856,11 +856,14 @@ impl Healer<'_> {
         after: &mut Option<u64>,
     ) -> Result<Option<String>, OpnsenseError> {
         let applied = self.reconfigure().await?;
+        let mut check = Recheck::Stale;
         if applied {
-            *after = self.recheck(&t.device).await?;
+            check = self.recheck(&t.device).await?;
         }
-        if after.is_none() {
-            let bounce = "wireguard/server/toggle_server";
+        let bounce = "wireguard/server/toggle_server";
+        if check == Recheck::Unknown {
+            self.skip("bounce instance", bounce, UNREADABLE.to_string());
+        } else if check == Recheck::Stale {
             match (&t.uuid, &t.bounce_refused) {
                 // A bounce saves toggles it cannot apply without reconfigure.
                 _ if !applied => self.skip(
@@ -879,17 +882,37 @@ impl Healer<'_> {
                         .bounce(uuid, t.instance.as_deref().unwrap_or(&t.device))
                         .await?
                     {
-                        *after = self.recheck(&t.device).await?;
+                        check = self.recheck(&t.device).await?;
                     }
                 }
             }
         }
-        match after {
-            Some(_) => Ok(None),
-            None => self.pia_cron(t).await,
+        match check {
+            Recheck::Fresh(age) => {
+                *after = Some(age);
+                Ok(None)
+            }
+            Recheck::Stale => self.pia_cron(t).await,
+            Recheck::Unknown => {
+                self.skip(
+                    "find PIAWireguard cron job",
+                    CRON_JOBS,
+                    UNREADABLE.to_string(),
+                );
+                Ok(None)
+            }
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recheck {
+    Fresh(u64),
+    Stale,
+    Unknown,
+}
+
+const UNREADABLE: &str = "handshake unreadable after reconfigure; grant VPN: WireGuard: Status";
 
 /// PIAWireguard names its instances and gateways after PIA; a cron job may
 /// also name the tunnel it manages in its parameters.
@@ -1355,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn heal_records_a_denied_recheck_and_carries_on() {
+    fn heal_stops_after_a_denied_recheck() {
         let mut routes = read_routes(STALE_AT, "1");
         routes[0].2 = vec![(200, show(STALE_AT).to_string()), (403, String::new())];
         routes.extend([
@@ -1380,12 +1403,14 @@ mod tests {
         assert!(!t.healed);
         assert!(r.failed);
         assert_eq!(
-            posts(&calls),
-            [
-                "wireguard/service/reconfigure",
-                "wireguard/server/toggle_server/srv-4/0"
-            ]
+            t.steps
+                .iter()
+                .filter(|s| s.result == format!("skipped: {UNREADABLE}"))
+                .count(),
+            2
         );
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        assert!(!calls.iter().any(|(_, p)| p.contains("cron/")));
     }
 
     #[test]
