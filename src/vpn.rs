@@ -102,6 +102,9 @@ pub struct VpnTunnel {
     pub routes: Vec<PolicyRoute>,
     /// Hosts policy-routed into this tunnel while it is stale.
     pub stranded_hosts: Vec<String>,
+    /// Group routes from `VpnHealth::possible_group_routes` whose group name shares
+    /// a token with this tunnel's gateway, instance or device name.
+    pub possibly_stranded: Vec<PolicyRoute>,
     /// Why heal must not bounce this instance; `None` when bouncing is safe.
     pub bounce_refused: Option<String>,
 }
@@ -111,6 +114,9 @@ pub struct VpnHealth {
     pub stale_after_secs: u64,
     pub tunnels: Vec<VpnTunnel>,
     pub findings: Vec<VpnFinding>,
+    /// Routes via a gateway group while any outbound tunnel is stale; `gateway`
+    /// is the group name. Group membership is not readable over the API.
+    pub possible_group_routes: Vec<PolicyRoute>,
     pub healthy: bool,
 }
 
@@ -201,8 +207,34 @@ fn field_true(row: &Value, key: &str) -> bool {
     row.get(key).is_some_and(truthy)
 }
 
-fn server_device(row: &Value) -> Option<String> {
-    value_str(row, "interface").or_else(|| value_str(row, "instance").map(|i| format!("wg{i}")))
+fn is_wg_device(name: &str) -> bool {
+    name.strip_prefix("wg")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// OPNsense names an instance's device `wg<instance>` (Wireguard/FieldTypes/ServerField.php);
+/// an assigned id (`opt4`) in `interface` is mapped through the gateway rows.
+fn server_device(row: &Value, gateways: &[Value]) -> Option<String> {
+    if let Some(i) = value_str(row, "instance") {
+        return Some(format!("wg{i}"));
+    }
+    let iface = value_str(row, "interface")?;
+    if is_wg_device(&iface) {
+        return Some(iface);
+    }
+    gateways
+        .iter()
+        .find(|g| value_str(g, "interface").as_deref() == Some(iface.as_str()))
+        .and_then(|g| value_str(g, "if"))
+        .filter(|d| is_wg_device(d))
+}
+
+/// `ifname` may hold the instance name rather than the device, so only a `wgN` value counts.
+pub(crate) fn show_device(row: &Value) -> Option<String> {
+    WG_DEVICE_KEYS
+        .iter()
+        .filter_map(|k| value_str(row, k))
+        .find(|d| is_wg_device(d))
 }
 
 /// Freshest handshake and the endpoints of `device`'s peers in `show` rows;
@@ -270,11 +302,15 @@ fn rule_uses_gateway(rule_gateway: &str, name: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(' '))
 }
 
+fn routing_rule(rule: &Value) -> bool {
+    rule.get("enabled").is_none_or(truthy)
+        && value_str(rule, "action").is_none_or(|a| a.eq_ignore_ascii_case("pass"))
+}
+
 fn policy_routes(rules: &[Value], aliases: &[Value], gateway: &str) -> Vec<PolicyRoute> {
     rules
         .iter()
-        .filter(|r| r.get("enabled").is_none_or(truthy))
-        .filter(|r| value_str(r, "action").is_none_or(|a| a.eq_ignore_ascii_case("pass")))
+        .filter(|r| routing_rule(r))
         .filter(|r| value_str(r, "gateway").is_some_and(|g| rule_uses_gateway(&g, gateway)))
         .map(|r| {
             let source = value_str(r, "source_net").unwrap_or_else(|| "any".to_string());
@@ -308,7 +344,32 @@ fn tunnel_gateway(row: &Value, status: &[Value]) -> TunnelGateway {
 
 /// search_gateway carries no gateway-group membership, so a rule gateway
 /// naming no known gateway is treated as a group that may contain this tunnel.
-fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String> {
+fn group_gateways(rules: &[Value], known: &[Value]) -> Vec<String> {
+    let names: Vec<String> = known.iter().filter_map(|g| value_str(g, "name")).collect();
+    rules
+        .iter()
+        .filter(|r| routing_rule(r))
+        .filter_map(|r| value_str(r, "gateway"))
+        .filter(|g| !g.is_empty())
+        .filter(|g| !names.iter().any(|n| rule_uses_gateway(g, n)))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn name_tokens(name: &str) -> BTreeSet<String> {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "gw" | "wg" | "vpn"))
+        .collect()
+}
+
+fn group_relates(group: &str, names: &[&str]) -> bool {
+    let group = name_tokens(group);
+    names.iter().any(|n| !name_tokens(n).is_disjoint(&group))
+}
+
+fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway], names: &[&str]) -> Option<String> {
     let Some(known) = views.gateways.as_ref() else {
         return Some(
             "gateways unreadable (needs System: Gateways); refusing to bounce".to_string(),
@@ -326,15 +387,17 @@ fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String
                 .to_string(),
         );
     };
-    let names: Vec<String> = known.iter().filter_map(|g| value_str(g, "name")).collect();
-    let group = rules
-        .iter()
-        .filter(|r| r.get("enabled").is_none_or(truthy))
-        .filter_map(|r| value_str(r, "gateway"))
-        .filter(|g| !g.is_empty())
-        .find(|g| !names.iter().any(|n| rule_uses_gateway(g, n)));
-    group.map(|g| {
-        format!("rules route via {g}, which may be a gateway group containing this tunnel; refusing to bounce")
+    let groups = group_gateways(rules, known);
+    if let Some(g) = groups.iter().find(|g| group_relates(g, names)) {
+        return Some(format!(
+            "rules route via {g}, which may be a gateway group containing this tunnel; refusing to bounce"
+        ));
+    }
+    (!groups.is_empty()).then(|| {
+        format!(
+            "rules route via groups {}; membership unreadable, refusing to bounce",
+            groups.join(", ")
+        )
     })
 }
 
@@ -368,17 +431,27 @@ pub fn vpn_health(
     now: u64,
     stale_after_secs: u64,
 ) -> VpnHealth {
+    let empty = Vec::new();
+    let known_gateways = views.gateways.as_ref().unwrap_or(&empty);
     let mut devices: BTreeSet<String> = BTreeSet::new();
     for r in views.servers.iter().flatten() {
-        devices.extend(server_device(r));
+        devices.extend(server_device(r, known_gateways));
     }
     for r in views.show.iter().flatten() {
-        devices.extend(value_str(r, "if"));
+        devices.extend(show_device(r));
     }
-    let empty = Vec::new();
     let status = views.gateway_status.as_ref().unwrap_or(&empty);
     let rules = views.rules.as_ref().unwrap_or(&empty);
     let aliases = views.aliases.as_ref().unwrap_or(&empty);
+    let groups = views
+        .gateways
+        .as_ref()
+        .map(|g| group_gateways(rules, g))
+        .unwrap_or_default();
+    let group_routes: Vec<PolicyRoute> = groups
+        .iter()
+        .flat_map(|g| policy_routes(rules, aliases, g))
+        .collect();
 
     let tunnels: Vec<VpnTunnel> = devices
         .into_iter()
@@ -387,7 +460,7 @@ pub fn vpn_health(
                 .servers
                 .iter()
                 .flatten()
-                .find(|r| server_device(r).as_deref() == Some(device.as_str()));
+                .find(|r| server_device(r, known_gateways).as_deref() == Some(device.as_str()));
             let enabled = server.is_none_or(|s| s.get("enabled").is_none_or(truthy));
             let handshake = views
                 .show
@@ -427,9 +500,22 @@ pub fn vpn_health(
             } else {
                 Vec::new()
             };
-            let bounce_refused = bounce_refusal(&views, &gateways);
+            let instance = server.and_then(|s| value_str(s, "name"));
+            let mut names: Vec<&str> = gateways.iter().map(|g| g.name.as_str()).collect();
+            names.push(&device);
+            names.extend(instance.as_deref());
+            let possibly_stranded = if stale == Some(true) && role == TunnelRole::Outbound {
+                group_routes
+                    .iter()
+                    .filter(|r| group_relates(&r.gateway, &names))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let bounce_refused = bounce_refusal(&views, &gateways, &names);
             VpnTunnel {
-                instance: server.and_then(|s| value_str(s, "name")),
+                instance,
                 uuid: server.and_then(|s| value_str(s, "uuid")),
                 enabled,
                 role,
@@ -440,6 +526,7 @@ pub fn vpn_health(
                 gateways,
                 routes,
                 stranded_hosts,
+                possibly_stranded,
                 bounce_refused,
                 device,
             }
@@ -458,6 +545,16 @@ pub fn vpn_health(
             } else {
                 format!("; stranding {}", t.stranded_hosts.join(", "))
             };
+            let groups: Vec<String> = t
+                .possibly_stranded
+                .iter()
+                .map(|r| format!("{} via group {}", r.hosts.join(", "), r.gateway))
+                .collect();
+            let hosts = if groups.is_empty() {
+                hosts
+            } else {
+                format!("{hosts}; possibly stranding {}", groups.join("; "))
+            };
             findings.push(VpnFinding {
                 kind: FindingKind::StaleTunnel,
                 tunnel: Some(t.device.clone()),
@@ -472,11 +569,36 @@ pub fn vpn_health(
                 .filter_map(|g| monitor_finding(&t.device, g)),
         );
     }
+    let any_stale_outbound = tunnels
+        .iter()
+        .any(|t| t.stale == Some(true) && t.role == TunnelRole::Outbound);
+    let possible_group_routes = if any_stale_outbound {
+        group_routes
+    } else {
+        Vec::new()
+    };
+    if !possible_group_routes.is_empty() {
+        let routes: Vec<String> = possible_group_routes
+            .iter()
+            .map(|r| format!("{} via group {}", r.hosts.join(", "), r.gateway))
+            .collect();
+        findings.push(VpnFinding {
+            kind: FindingKind::StaleTunnel,
+            tunnel: None,
+            message: format!(
+                "a tunnel is stale and gateway-group membership is not readable over the API, so these routes may be stranded: {}",
+                routes.join("; ")
+            ),
+            endpoint: None,
+            privilege: None,
+        });
+    }
     let healthy = findings.is_empty();
     VpnHealth {
         stale_after_secs,
         tunnels,
         findings,
+        possible_group_routes,
         healthy,
     }
 }
@@ -541,6 +663,8 @@ struct Healer<'a> {
     steps: Vec<VpnHealStep>,
     /// Outcome of the one shared reconfigure, sent before the first target's bounce.
     applied: Option<bool>,
+    /// Set by a step that failed without stopping the heal of the current tunnel.
+    error: Option<String>,
 }
 
 impl Healer<'_> {
@@ -591,12 +715,25 @@ impl Healer<'_> {
         });
     }
 
-    /// Wait the settle window, then return the device's handshake age if fresh.
-    async fn recheck(&mut self, device: &str) -> Result<Option<u64>, OpnsenseError> {
+    /// Wait the settle window, then measure the device's handshake.
+    async fn recheck(&mut self, device: &str) -> Result<Recheck, OpnsenseError> {
         if !self.opts.settle.is_zero() {
             plugin_toolkit::time::sleep(self.opts.settle).await;
         }
-        let show: SearchResult<Value> = get_json(self.client, &self.cfg.api_url(SHOW)).await?;
+        let show: SearchResult<Value> = match get_json(self.client, &self.cfg.api_url(SHOW)).await {
+            Ok(s) => s,
+            Err(e @ OpnsenseError::Forbidden { .. }) => {
+                self.steps.push(VpnHealStep {
+                    action: "re-check handshake".to_string(),
+                    endpoint: format!("/api/{SHOW}"),
+                    result: format!("denied: {e}"),
+                });
+                self.error
+                    .get_or_insert_with(|| format!("re-check handshake denied: {e}"));
+                return Ok(Recheck::Unknown);
+            }
+            Err(e) => return Err(e),
+        };
         let latest = device_handshake(&show.rows, device).and_then(|(t, _)| t);
         let now = (self.opts.now)();
         self.steps.push(VpnHealStep {
@@ -608,7 +745,7 @@ impl Healer<'_> {
         });
         Ok(latest
             .filter(|_| !is_stale(latest, now, self.opts.stale_after_secs))
-            .map(|t| now.saturating_sub(t)))
+            .map_or(Recheck::Stale, |t| Recheck::Fresh(now.saturating_sub(t))))
     }
 
     /// Sent once per heal run: `wireguard configure` only restarts instances
@@ -763,6 +900,7 @@ impl Healer<'_> {
             Ok(n) => (n, None),
             Err(e) => (None, Some(e.to_string())),
         };
+        let error = error.or(self.error.take());
         TunnelHeal {
             device: t.device.clone(),
             instance: t.instance.clone(),
@@ -780,11 +918,14 @@ impl Healer<'_> {
         after: &mut Option<u64>,
     ) -> Result<Option<String>, OpnsenseError> {
         let applied = self.reconfigure().await?;
+        let mut check = Recheck::Stale;
         if applied {
-            *after = self.recheck(&t.device).await?;
+            check = self.recheck(&t.device).await?;
         }
-        if after.is_none() {
-            let bounce = "wireguard/server/toggle_server";
+        let bounce = "wireguard/server/toggle_server";
+        if check == Recheck::Unknown {
+            self.skip("bounce instance", bounce, UNREADABLE.to_string());
+        } else if check == Recheck::Stale {
             match (&t.uuid, &t.bounce_refused) {
                 // A bounce saves toggles it cannot apply without reconfigure.
                 _ if !applied => self.skip(
@@ -803,17 +944,37 @@ impl Healer<'_> {
                         .bounce(uuid, t.instance.as_deref().unwrap_or(&t.device))
                         .await?
                     {
-                        *after = self.recheck(&t.device).await?;
+                        check = self.recheck(&t.device).await?;
                     }
                 }
             }
         }
-        match after {
-            Some(_) => Ok(None),
-            None => self.pia_cron(t).await,
+        match check {
+            Recheck::Fresh(age) => {
+                *after = Some(age);
+                Ok(None)
+            }
+            Recheck::Stale => self.pia_cron(t).await,
+            Recheck::Unknown => {
+                self.skip(
+                    "find PIAWireguard cron job",
+                    CRON_JOBS,
+                    UNREADABLE.to_string(),
+                );
+                Ok(None)
+            }
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recheck {
+    Fresh(u64),
+    Stale,
+    Unknown,
+}
+
+const UNREADABLE: &str = "handshake unreadable after reconfigure; grant VPN: WireGuard: Status";
 
 /// PIAWireguard names its instances and gateways after PIA; a cron job may
 /// also name the tunnel it manages in its parameters.
@@ -893,6 +1054,7 @@ pub async fn heal_vpn(
         opts,
         steps: Vec::new(),
         applied: None,
+        error: None,
     };
     let mut tunnels = Vec::new();
     for t in &targets {
@@ -1206,6 +1368,181 @@ mod tests {
         let (r, calls) = heal_with(routes, None);
         r.unwrap();
         assert!(posts(&calls).is_empty());
+    }
+
+    #[test]
+    fn server_device_comes_from_the_instance_or_maps_an_opt_id_through_gateways() {
+        let gw = gateways("0")["rows"].as_array().unwrap().clone();
+        let opt = json!({"name": "PIA_Vancouver", "interface": "opt4"});
+        assert_eq!(server_device(&opt, &gw).as_deref(), Some("wg4"));
+        let both = json!({"instance": "4", "interface": "opt1"});
+        assert_eq!(server_device(&both, &gw).as_deref(), Some("wg4"));
+        assert_eq!(server_device(&json!({"interface": "opt9"}), &gw), None);
+        assert_eq!(server_device(&json!({"interface": "wan"}), &gw), None);
+    }
+
+    #[test]
+    fn opt_interface_on_a_server_row_gives_no_extra_device() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut sv = servers();
+        sv["rows"][0] =
+            json!({"uuid": "srv-4", "name": "PIA_Vancouver", "enabled": "1", "interface": "opt4"});
+        routes[1].2 = ok(sv);
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let h = r.unwrap();
+        let devices: Vec<&str> = h.tunnels.iter().map(|t| t.device.as_str()).collect();
+        assert_eq!(devices, ["wg1", "wg4"]);
+        assert_eq!(wg4(&h).uuid.as_deref(), Some("srv-4"));
+    }
+
+    #[test]
+    fn ifname_only_show_rows_list_devices_without_an_instance() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[1].2 = ok(json!({"rows": []}));
+        routes[0].2 = ok(json!({"rows": [
+            {"type": "interface", "ifname": "wg7"},
+            {"type": "peer", "ifname": "wg7", "name": "p", "public-key": "pk", "latest-handshake": NOW - 5},
+            {"type": "peer", "if": "wg4", "ifname": "PIA_Vancouver", "name": "pia",
+             "public-key": "pk", "latest-handshake": STALE_AT},
+        ]}));
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let devices: Vec<String> = r.unwrap().tunnels.into_iter().map(|t| t.device).collect();
+        assert_eq!(devices, ["wg4", "wg7"]);
+    }
+
+    #[test]
+    fn hosts_routed_via_a_gateway_group_are_possibly_stranded() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut ru = rules();
+        ru["rows"][2]["gateway"] = json!("PIA_FAILOVER");
+        ru["rows"][2]["source_net"] = json!("10.10.10.20");
+        routes[4].2 = ok(ru);
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        let h = r.unwrap();
+        let t = wg4(&h);
+        assert_eq!(t.possibly_stranded.len(), 1);
+        assert_eq!(t.possibly_stranded[0].gateway, "PIA_FAILOVER");
+        assert_eq!(t.possibly_stranded[0].hosts, ["10.10.10.20"]);
+        assert!(!t.stranded_hosts.contains(&"10.10.10.20".to_string()));
+        let msg = &h.findings[0].message;
+        assert!(
+            msg.contains("possibly stranding 10.10.10.20 via group PIA_FAILOVER"),
+            "{msg}"
+        );
+        let wg1 = h.tunnels.iter().find(|t| t.device == "wg1").unwrap();
+        assert!(wg1.possibly_stranded.is_empty());
+        assert_eq!(h.possible_group_routes.len(), 1);
+    }
+
+    fn two_stale_tunnels(group: &str) -> VpnHealth {
+        let mut routes = read_routes(STALE_AT, "0");
+        let mut sh = show(STALE_AT);
+        sh["rows"].as_array_mut().unwrap().push(json!(
+            {"type": "peer", "if": "wg7", "ifname": "Mullvad_Oslo", "name": "mv",
+             "public-key": "pk7", "endpoint": "198.51.100.7:51820", "latest-handshake": STALE_AT}
+        ));
+        routes[0].2 = ok(sh);
+        let mut sv = servers();
+        sv["rows"].as_array_mut().unwrap().push(json!(
+            {"uuid": "srv-7", "name": "Mullvad_Oslo", "enabled": "1", "instance": "7", "interface": "wg7"}
+        ));
+        routes[1].2 = ok(sv);
+        let mut gw = gateways("0");
+        gw["rows"].as_array_mut().unwrap().push(json!(
+            {"name": "WG_OSLO_GW", "interface": "opt7", "if": "wg7", "gateway": "10.64.0.1",
+             "defaultgw": false, "upstream": false, "monitor_disable": "0", "monitor": "10.64.0.1", "disabled": false}
+        ));
+        routes[2].2 = ok(gw);
+        let mut ru = rules();
+        ru["rows"][2]["gateway"] = json!(group);
+        ru["rows"][2]["source_net"] = json!("10.10.10.20");
+        routes[4].2 = ok(ru);
+        let (r, _) = with_mock(routes, async |c, cfg| {
+            read_vpn_health(c, cfg, 180, NOW).await
+        });
+        r.unwrap()
+    }
+
+    fn group_findings(h: &VpnHealth) -> usize {
+        h.findings
+            .iter()
+            .filter(|f| f.tunnel.is_none() && f.message.contains("via group"))
+            .count()
+    }
+
+    #[test]
+    fn unrelated_group_is_reported_once_at_health_level() {
+        let h = two_stale_tunnels("BACKUP_LINKS");
+        let stale: Vec<&VpnTunnel> = h.tunnels.iter().filter(|t| t.stale == Some(true)).collect();
+        assert_eq!(stale.len(), 2);
+        assert!(stale.iter().all(|t| t.possibly_stranded.is_empty()));
+        assert_eq!(h.possible_group_routes.len(), 1);
+        assert_eq!(group_findings(&h), 1);
+        assert!(
+            !h.findings
+                .iter()
+                .any(|f| f.tunnel.is_some() && f.message.contains("BACKUP_LINKS"))
+        );
+    }
+
+    #[test]
+    fn related_group_is_listed_on_its_tunnel_only() {
+        let h = two_stale_tunnels("OSLO_FAILOVER");
+        let wg7 = h.tunnels.iter().find(|t| t.device == "wg7").unwrap();
+        assert_eq!(wg7.possibly_stranded.len(), 1);
+        assert_eq!(wg7.possibly_stranded[0].gateway, "OSLO_FAILOVER");
+        assert!(wg4(&h).possibly_stranded.is_empty());
+        assert_eq!(group_findings(&h), 1);
+    }
+
+    #[test]
+    fn heal_stops_after_a_denied_recheck() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[0].2 = vec![(200, show(STALE_AT).to_string()), (403, String::new())];
+        routes.push(("POST", "wireguard/service/reconfigure", reply("ok")));
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        let r = r.unwrap();
+        let t = &r.tunnels[0];
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.action == "re-check handshake" && s.result.starts_with("denied"))
+        );
+        assert!(
+            t.error
+                .as_deref()
+                .unwrap()
+                .contains("re-check handshake denied")
+        );
+        assert!(!t.healed);
+        assert!(r.failed);
+        assert_eq!(
+            t.steps
+                .iter()
+                .filter(|s| s.result == format!("skipped: {UNREADABLE}"))
+                .count(),
+            2
+        );
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        assert!(!calls.iter().any(|(_, p)| p.contains("cron/")));
+    }
+
+    #[test]
+    fn non_pass_rules_with_unknown_gateways_are_not_groups() {
+        let known = [json!({"name": "WG_GW"})];
+        let rules = [
+            json!({"enabled": "1", "action": "block", "gateway": "STALE_GW"}),
+            json!({"enabled": "1", "action": "reject", "gateway": "STALE_GW"}),
+            json!({"enabled": "1", "action": "pass", "gateway": "PIA_FAILOVER"}),
+        ];
+        assert_eq!(group_gateways(&rules, &known), ["PIA_FAILOVER"]);
+        assert!(group_gateways(&rules[..2], &known).is_empty());
     }
 
     #[test]
@@ -1824,5 +2161,18 @@ mod tests {
         assert!(posts(&calls).is_empty());
         let (r, _) = heal_with(read_routes(NOW - 5, "0"), Some("wg9"));
         assert!(matches!(r, Err(OpnsenseError::NotFound { .. })));
+    }
+
+    #[test]
+    fn bounce_refusal_names_the_group_related_to_the_tunnel() {
+        let rule = |gw: &str| json!({"gateway": gw, "enabled": "1", "action": "pass"});
+        let views = VpnViews {
+            gateways: Some(vec![json!({"name": "WAN_GW"})]),
+            rules: Some(vec![rule("HOME_FAILOVER"), rule("VANCOUVER_GROUP")]),
+            ..Default::default()
+        };
+        let msg = bounce_refusal(&views, &[], &["WG_VANCOUVER_GW", "wg1"]).unwrap();
+        assert!(msg.contains("VANCOUVER_GROUP"), "{msg}");
+        assert!(!msg.contains("HOME_FAILOVER"), "{msg}");
     }
 }

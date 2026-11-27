@@ -1000,10 +1000,7 @@ pub fn handshake_report(
             let latest_handshake = value_u64(r, "latest-handshake").filter(|t| *t > 0);
             let handshake_age_secs = latest_handshake.map(|t| now.saturating_sub(t));
             WireguardPeerHandshake {
-                interface: WG_DEVICE_KEYS
-                    .iter()
-                    .find_map(|k| value_str(r, k))
-                    .unwrap_or_default(),
+                interface: vpn::show_device(r).unwrap_or_default(),
                 peer: value_str(r, "name").unwrap_or_default(),
                 public_key: value_str(r, "public-key").unwrap_or_default(),
                 endpoint: value_str(r, "endpoint").filter(|e| e != "(none)"),
@@ -1895,6 +1892,12 @@ mod tests {
         assert_eq!(r.peers[2].latest_handshake, None);
         assert_eq!(r.peers[2].endpoint, None);
         assert!(r.peers[2].stale);
+    }
+
+    #[test]
+    fn handshake_report_skips_instance_name_in_ifname() {
+        let rows = vec![json!({"type":"peer","ifname":"PIA_Vancouver","if":"wg4","name":"pia"})];
+        assert_eq!(handshake_report(&rows, 1000, 180).peers[0].interface, "wg4");
     }
 
     #[test]
