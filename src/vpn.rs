@@ -55,7 +55,7 @@ pub struct TunnelGateway {
     pub address: Option<String>,
     /// Assigned interface id (`opt4`).
     pub interface: Option<String>,
-    /// The gateway is (or may become) the default route; heal never bounces its tunnel.
+    /// The gateway is (or may become) the default route; heal refuses to bounce its tunnel.
     pub default_route: bool,
     pub monitor_disabled: bool,
     pub monitor_ip: Option<String>,
@@ -91,6 +91,8 @@ pub struct VpnTunnel {
     pub routes: Vec<PolicyRoute>,
     /// Hosts policy-routed into this tunnel while it is stale.
     pub stranded_hosts: Vec<String>,
+    /// Why heal must not bounce this instance; `None` when bouncing is safe.
+    pub bounce_refused: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -284,6 +286,38 @@ fn tunnel_gateway(row: &Value, status: &[Value]) -> TunnelGateway {
     }
 }
 
+/// search_gateway carries no gateway-group membership, so a rule gateway
+/// naming no known gateway is treated as a group that may contain this tunnel.
+fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String> {
+    let Some(known) = views.gateways.as_ref() else {
+        return Some(
+            "gateways unreadable (needs System: Gateways); refusing to bounce".to_string(),
+        );
+    };
+    if let Some(g) = gateways.iter().find(|g| g.default_route) {
+        return Some(format!(
+            "gateway {} is default/upstream; refusing to bounce",
+            g.name
+        ));
+    }
+    let Some(rules) = views.rules.as_ref() else {
+        return Some(
+            "firewall rules unreadable, so gateway-group membership is unknown; refusing to bounce"
+                .to_string(),
+        );
+    };
+    let names: Vec<String> = known.iter().filter_map(|g| value_str(g, "name")).collect();
+    let group = rules
+        .iter()
+        .filter(|r| r.get("enabled").is_none_or(truthy))
+        .filter_map(|r| value_str(r, "gateway"))
+        .filter(|g| !g.is_empty())
+        .find(|g| !names.iter().any(|n| rule_uses_gateway(g, n)));
+    group.map(|g| {
+        format!("rules route via {g}, which may be a gateway group containing this tunnel; refusing to bounce")
+    })
+}
+
 fn monitor_finding(device: &str, gw: &TunnelGateway) -> Option<VpnFinding> {
     let unmonitored_status = gw.status.as_deref() == Some("none");
     if !gw.monitor_disabled && gw.monitor_ip.is_some() && !unmonitored_status {
@@ -366,6 +400,7 @@ pub fn vpn_health(
             } else {
                 Vec::new()
             };
+            let bounce_refused = bounce_refusal(&views, &gateways);
             VpnTunnel {
                 instance: server.and_then(|s| value_str(s, "name")),
                 uuid: server.and_then(|s| value_str(s, "uuid")),
@@ -377,6 +412,7 @@ pub fn vpn_health(
                 gateways,
                 routes,
                 stranded_hosts,
+                bounce_refused,
                 device,
             }
         })
@@ -653,12 +689,8 @@ impl Healer<'_> {
         }
         if after.is_none() {
             let bounce = "wireguard/server/toggle_server";
-            match (&t.uuid, t.gateways.iter().find(|g| g.default_route)) {
-                (_, Some(g)) => self.skip(
-                    "bounce instance",
-                    bounce,
-                    format!("gateway {} carries the default route", g.name),
-                ),
+            match (&t.uuid, &t.bounce_refused) {
+                (_, Some(why)) => self.skip("bounce instance", bounce, why.clone()),
                 (None, None) => self.skip(
                     "bounce instance",
                     bounce,
@@ -1114,8 +1146,60 @@ mod tests {
         let (r, calls) = heal_with(routes, None);
         let t = &r.unwrap().tunnels[0];
         assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
-        assert!(t.steps.iter().any(|s| s.result.contains("default route")));
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.result.contains("default/upstream"))
+        );
         assert!(t.needs_shell.as_deref().unwrap().contains("no cron job"));
+    }
+
+    fn refused_bounce(routes: Vec<Route>) -> TunnelHeal {
+        let mut routes = routes;
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("GET", CRON_JOBS, ok(json!({"rows": []}))),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
+        r.unwrap().tunnels.remove(0)
+    }
+
+    #[test]
+    fn heal_refuses_to_bounce_when_gateways_are_unreadable() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes[2].2 = denied();
+        let t = refused_bounce(routes);
+        assert!(t.steps.iter().any(|s| s.result
+            == "skipped: gateways unreadable (needs System: Gateways); refusing to bounce"));
+    }
+
+    #[test]
+    fn heal_refuses_to_bounce_the_active_default_gateway() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut gw = gateways("1");
+        gw["rows"][1]["defaultgw"] = json!(true);
+        routes[2].2 = ok(gw);
+        let t = refused_bounce(routes);
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.result.contains("WG_VANCOUVER_GW is default/upstream"))
+        );
+    }
+
+    #[test]
+    fn heal_refuses_to_bounce_a_possible_gateway_group_member() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut r = rules();
+        r["rows"][2]["gateway"] = json!("PIA_FAILOVER");
+        routes[4].2 = ok(r);
+        let t = refused_bounce(routes);
+        assert!(
+            t.steps
+                .iter()
+                .any(|s| s.result.contains("PIA_FAILOVER") && s.result.contains("gateway group"))
+        );
     }
 
     #[test]
