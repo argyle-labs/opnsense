@@ -596,50 +596,78 @@ impl Healer<'_> {
             .await
     }
 
-    /// Disable then re-enable one instance; re-enables on any failure after
-    /// the disable so the tunnel is never left off.
-    async fn bounce(&mut self, uuid: &str) -> Result<bool, OpnsenseError> {
-        let off = format!("wireguard/server/toggle_server/{uuid}/0");
-        let on = format!("wireguard/server/toggle_server/{uuid}/1");
-        if !self.post("disable instance", &off).await? {
-            return Ok(false);
-        }
-        let rest = async {
-            self.reconfigure().await?;
-            let enabled = self.post("enable instance", &on).await?;
-            self.reconfigure().await?;
-            Ok::<bool, OpnsenseError>(enabled)
-        }
-        .await;
-        match rest {
-            Ok(true) => Ok(true),
-            outcome => {
-                let rescued = post_json(self.client, &self.cfg.api_url(&on), &json!({}))
-                    .await
-                    .is_ok()
-                    && post_json(
-                        self.client,
-                        &self.cfg.api_url("wireguard/service/reconfigure"),
-                        &json!({}),
-                    )
-                    .await
-                    .is_ok();
-                let state = if rescued {
-                    "was re-enabled"
-                } else {
-                    "may be left disabled; check VPN > WireGuard > Instances"
-                };
+    /// [`Self::post`], but a `"result":"failed"` reply is an error.
+    async fn post_ok(&mut self, action: &str, path: &str) -> Result<bool, OpnsenseError> {
+        let sent = self.post(action, path).await?;
+        match self.steps.last() {
+            Some(s) if sent && s.result.eq_ignore_ascii_case("failed") => {
                 Err(OpnsenseError::Rejected {
-                    result: "bounce failed".to_string(),
-                    body: format!(
-                        "instance {uuid} {state}: {}",
-                        outcome
-                            .err()
-                            .map_or("enable denied".to_string(), |e| e.to_string())
-                    ),
+                    result: s.result.clone(),
+                    body: format!("{action} ({})", s.endpoint),
                 })
             }
+            _ => Ok(sent),
         }
+    }
+
+    /// A rescue POST; any error is recorded as a step instead of returned.
+    async fn rescue(&mut self, action: &str, path: &str) -> bool {
+        let before = self.steps.len();
+        match self.post_ok(action, path).await {
+            Ok(sent) => sent,
+            Err(e) => {
+                if self.steps.len() == before {
+                    self.steps.push(VpnHealStep {
+                        action: action.to_string(),
+                        endpoint: format!("/api/{path}"),
+                        result: format!("error: {e}"),
+                    });
+                }
+                false
+            }
+        }
+    }
+
+    /// Disable then re-enable one instance; re-enables on any failure after
+    /// the disable so the tunnel is never left off.
+    async fn bounce(&mut self, uuid: &str, instance: &str) -> Result<bool, OpnsenseError> {
+        let off = format!("wireguard/server/toggle_server/{uuid}/0");
+        let on = format!("wireguard/server/toggle_server/{uuid}/1");
+        let rest = async {
+            if !self.post_ok("disable instance", &off).await? {
+                return Ok(None);
+            }
+            self.post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .await?;
+            let enabled = self.post_ok("enable instance", &on).await?;
+            self.post_ok("reconfigure WireGuard", "wireguard/service/reconfigure")
+                .await?;
+            Ok::<Option<bool>, OpnsenseError>(Some(enabled))
+        }
+        .await;
+        let cause = match rest {
+            Ok(None) => return Ok(false),
+            Ok(Some(true)) => return Ok(true),
+            Ok(Some(false)) => "enable denied".to_string(),
+            // OPNsense may have saved enabled=0 even when the disable reply was lost.
+            Err(e) => e.to_string(),
+        };
+        let rescued = self.rescue("re-enable instance (rescue)", &on).await
+            && self
+                .rescue(
+                    "reconfigure WireGuard (rescue)",
+                    "wireguard/service/reconfigure",
+                )
+                .await;
+        let state = if rescued {
+            "was re-enabled".to_string()
+        } else {
+            format!("may be left disabled; check VPN > WireGuard > Instances > {instance}")
+        };
+        Err(OpnsenseError::Rejected {
+            result: "bounce failed".to_string(),
+            body: format!("instance {instance} (uuid {uuid}) {state}: {cause}"),
+        })
     }
 
     /// Enable a disabled PIAWireguard cron job, or say why a shell is needed.
@@ -727,7 +755,10 @@ impl Healer<'_> {
                     "instance uuid unknown (wireguard/server/search_server unreadable)".to_string(),
                 ),
                 (Some(uuid), None) => {
-                    if self.bounce(uuid).await? {
+                    if self
+                        .bounce(uuid, t.instance.as_deref().unwrap_or(&t.device))
+                        .await?
+                    {
                         after = self.recheck(&t.device).await?;
                     }
                 }
@@ -862,6 +893,9 @@ mod tests {
             let replies = &routes[i].2;
             let (status, body) = &replies[hits[i].min(replies.len() - 1)];
             hits[i] += 1;
+            if *status == 0 {
+                return Err("timed out".to_string());
+            }
             Ok::<String, String>(
                 plugin_toolkit::serde_json::to_string(&HttpResponse {
                     status: *status,
@@ -1257,6 +1291,48 @@ mod tests {
             Some("wireguard/service/reconfigure")
         );
         assert!(posts(&calls).contains(&"wireguard/server/toggle_server/srv-4/1".to_string()));
+    }
+
+    #[test]
+    fn heal_rescues_the_instance_when_the_disable_reply_is_lost() {
+        for disable in [
+            vec![(0, String::new())],
+            vec![(500, String::new())],
+            reply("failed"),
+        ] {
+            let mut routes = read_routes(STALE_AT, "1");
+            routes.extend([
+                ("POST", "wireguard/service/reconfigure", reply("ok")),
+                ("POST", "toggle_server/srv-4/0", disable),
+                ("POST", "toggle_server/srv-4/1", reply("Enabled")),
+            ]);
+            let (r, calls) = heal_with(routes, Some("wg4"));
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("was re-enabled"), "{e}");
+            assert_eq!(
+                posts(&calls),
+                [
+                    "wireguard/service/reconfigure",
+                    "wireguard/server/toggle_server/srv-4/0",
+                    "wireguard/server/toggle_server/srv-4/1",
+                    "wireguard/service/reconfigure",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn heal_says_the_instance_may_be_left_disabled_when_the_rescue_fails() {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", vec![(0, String::new())]),
+            ("POST", "toggle_server/srv-4/1", vec![(500, String::new())]),
+        ]);
+        let (r, _) = heal_with(routes, Some("wg4"));
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("may be left disabled"), "{e}");
+        assert!(e.contains("srv-4"), "{e}");
     }
 
     #[test]
