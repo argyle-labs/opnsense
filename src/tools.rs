@@ -20,6 +20,8 @@
 //!   - `opnsense.wireguard.handshakes`          per-peer handshake age, flagging stale tunnels
 //!   - `opnsense.netflow.health`                NetFlow capture/collection + flowd service state
 //!   - `opnsense.netflow.repair`                re-enable collection and restart stopped flowd services
+//!   - `opnsense.vpn.health`                    per-tunnel handshake, gateway monitor, and the LAN hosts each tunnel carries
+//!   - `opnsense.vpn.heal`                      reconfigure/bounce a stale tunnel, then fall back to the PIAWireguard cron job
 //!   - `opnsense.privileges`                    probe each tool's endpoint and report missing OPNsense privileges
 //!   - `opnsense.nat.forward.list`              list destination NAT port forwards
 //!   - `opnsense.nat.forward.set`               upsert a port forward by description; undoes the write on a failed apply/health check
@@ -36,6 +38,7 @@ use plugin_toolkit::reqwest;
 use crate::authz::require_admin;
 use crate::nat::{FilterRule, NatProtocol, NatWritePlan, PortForward, WriteOptions};
 use crate::plan::{Action, ReconfigurePlan, WritePlan};
+use crate::vpn::{VpnHealReport, VpnHealth};
 use crate::{
     Config, DotUpstream, HostOverride, Module, NetflowHealth, NetflowRepair, PiaForwardedPort,
     PrivilegeReport, Reservation, ServiceState, WireguardHandshakeReport,
@@ -565,11 +568,7 @@ async fn opnsense_wireguard_handshakes(
 ) -> Result<WireguardHandshakeReport> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default();
-    Ok(crate::wireguard_handshakes(&client, &cfg, args.stale_after_secs, now).await?)
+    Ok(crate::wireguard_handshakes(&client, &cfg, args.stale_after_secs, unix_now()).await?)
 }
 
 /// Report NetFlow capture and local collection state plus flowd/flowd_aggregate liveness.
@@ -594,6 +593,85 @@ async fn opnsense_netflow_repair(args: EndpointArgs, ctx: &ToolCtx) -> Result<Ne
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
     Ok(crate::repair_netflow(&client, &cfg).await?)
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct VpnHealthArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Seconds since the last handshake after which a tunnel counts as stale.
+    #[arg(long, default_value_t = 180)]
+    #[serde(default = "default_stale_after_secs")]
+    pub stale_after_secs: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Report each WireGuard tunnel's handshake age and staleness, the gateways on
+/// it with their monitor state, and the policy rules (and hosts) routed through
+/// it. Denied or missing endpoints become findings naming the privilege.
+#[orca_tool(domain = "opnsense", verb = "vpn.health", role = "any")]
+async fn opnsense_vpn_health(args: VpnHealthArgs, _ctx: &ToolCtx) -> Result<VpnHealth> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::vpn::read_vpn_health(&client, &cfg, args.stale_after_secs, unix_now()).await?)
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct VpnHealArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// WireGuard device (`wg4`) or instance name. Omit to heal every stale tunnel.
+    #[arg(long)]
+    #[serde(default)]
+    pub tunnel: Option<String>,
+    /// Seconds since the last handshake after which a tunnel counts as stale.
+    #[arg(long, default_value_t = 180)]
+    #[serde(default = "default_stale_after_secs")]
+    pub stale_after_secs: u64,
+    /// Seconds to wait after each fix before re-reading the handshake.
+    #[arg(long, default_value_t = 15)]
+    #[serde(default = "default_settle_secs")]
+    pub settle_secs: u64,
+}
+
+fn default_settle_secs() -> u64 {
+    15
+}
+
+/// [MUTATES STATE] Heal stale WireGuard tunnels: reconfigure WireGuard once per
+/// run, then disable/re-enable only that instance, re-checking the handshake after
+/// each; then enable a disabled PIAWireguard cron job, or report that only a shell
+/// can fix it. Reconfigure spans all instances but restarts only one whose config
+/// changed or whose interface is missing, so a bounce restarts only the bounced
+/// instance. Never writes gateways or routes, and refuses to bounce a tunnel unless
+/// gateways and rules were readable and its gateway is neither default/upstream nor
+/// possibly in a gateway group. `dryRun` previews.
+#[orca_tool(
+    domain = "opnsense",
+    verb = "vpn.heal",
+    role = "admin",
+    data_mutation = true,
+    execute_gated = true
+)]
+async fn opnsense_vpn_heal(args: VpnHealArgs, ctx: &ToolCtx) -> Result<VpnHealReport> {
+    require_admin(ctx)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    let opts = crate::vpn::HealOptions {
+        tunnel: args.tunnel.as_deref(),
+        stale_after_secs: args.stale_after_secs,
+        settle: std::time::Duration::from_secs(args.settle_secs),
+        now: &unix_now,
+    };
+    Ok(crate::vpn::heal_vpn(&client, &cfg, &opts).await?)
 }
 
 /// Probe each tool's read endpoint and report which OPNsense privileges the API
@@ -897,6 +975,18 @@ mod tests {
                             hw_address: "aa:bb:cc:dd:ee:ff".into(),
                             hostname: String::new(),
                             description: String::new(),
+                        },
+                        &c,
+                    )
+                    .await,
+                );
+                refused(
+                    opnsense_vpn_heal(
+                        VpnHealArgs {
+                            name: n(),
+                            tunnel: None,
+                            stale_after_secs: 180,
+                            settle_secs: 0,
                         },
                         &c,
                     )

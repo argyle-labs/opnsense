@@ -20,6 +20,7 @@ pub mod authz;
 pub mod nat;
 pub mod plan;
 pub mod tools;
+pub mod vpn;
 
 use plugin_toolkit::clap;
 use plugin_toolkit::reqwest;
@@ -351,7 +352,12 @@ fn transport(e: impl std::fmt::Display) -> OpnsenseError {
 pub const PRIVILEGES: &[(&str, &str)] = &[
     ("unbound/", "Services: Unbound"),
     ("kea/", "Services: DHCP: Kea(v4)"),
+    ("wireguard/server/", "VPN: WireGuard: Configuration"),
     ("wireguard/", "VPN: WireGuard: Status"),
+    ("routing/settings/", "System: Gateways"),
+    ("routes/gateway/status", "System: Gateways"),
+    ("firewall/filter/", "Firewall: Rules [new]"),
+    ("cron/", "System: Settings: Cron"),
     ("diagnostics/netflow/", "Diagnostics: Netflow configuration"),
     ("diagnostics/interface/", UNKNOWN_PRIVILEGE),
     ("core/service/", "Status: Services"),
@@ -979,6 +985,9 @@ fn value_u64(row: &Value, key: &str) -> Option<u64> {
     }
 }
 
+/// `wireguard/service/show` rows name their device in `ifname` or `if`, depending on release.
+pub(crate) const WG_DEVICE_KEYS: [&str; 2] = ["ifname", "if"];
+
 pub fn handshake_report(
     rows: &[Value],
     now: u64,
@@ -991,8 +1000,9 @@ pub fn handshake_report(
             let latest_handshake = value_u64(r, "latest-handshake").filter(|t| *t > 0);
             let handshake_age_secs = latest_handshake.map(|t| now.saturating_sub(t));
             WireguardPeerHandshake {
-                interface: value_str(r, "ifname")
-                    .or_else(|| value_str(r, "if"))
+                interface: WG_DEVICE_KEYS
+                    .iter()
+                    .find_map(|k| value_str(r, k))
                     .unwrap_or_default(),
                 peer: value_str(r, "name").unwrap_or_default(),
                 public_key: value_str(r, "public-key").unwrap_or_default(),
@@ -1179,6 +1189,25 @@ pub const PRIVILEGE_PROBES: &[(&str, &str)] = &[
         "core/service/search?searchPhrase=flowd&rowCount=-1",
     ),
     ("opnsense.pia.forwarded_port", "firewall/alias/searchItem"),
+    ("opnsense.vpn.health", "wireguard/service/show"),
+    (
+        "opnsense.vpn.health",
+        "wireguard/server/search_server?current=1&rowCount=-1",
+    ),
+    (
+        "opnsense.vpn.health",
+        "routing/settings/search_gateway?current=1&rowCount=-1",
+    ),
+    ("opnsense.vpn.health", "routes/gateway/status"),
+    (
+        "opnsense.vpn.health",
+        "firewall/filter/search_rule?current=1&rowCount=-1",
+    ),
+    ("opnsense.vpn.health", "firewall/alias/searchItem"),
+    (
+        "opnsense.vpn.heal",
+        "cron/settings/search_jobs?current=1&rowCount=-1",
+    ),
     (
         "opnsense.nat.forward.list",
         "firewall/d_nat/search_rule?current=1&rowCount=-1",
@@ -1706,6 +1735,10 @@ mod tests {
             "core/service/restart/flowd",
             "firewall/alias/getItem/x",
             "firewall/d_nat/apply",
+            "wireguard/service/reconfigure",
+            "wireguard/server/toggle_server/x/0",
+            "cron/settings/toggle_job/x/1",
+            "cron/service/reconfigure",
         ] {
             assert!(required_privilege(&cfg.api_url(path)).is_some(), "{path}");
         }
@@ -1780,6 +1813,10 @@ mod tests {
                 "Diagnostics: Netflow configuration",
                 "Status: Services",
                 "Firewall: Aliases",
+                "VPN: WireGuard: Configuration",
+                "System: Gateways",
+                "Firewall: Rules [new]",
+                "System: Settings: Cron",
                 UNKNOWN_PRIVILEGE,
             ]
         );
