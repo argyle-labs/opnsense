@@ -695,9 +695,8 @@ impl Healer<'_> {
             .rows
             .iter()
             .filter(|j| {
-                ["command", "description", "origin"].iter().any(|k| {
-                    value_str(j, k).is_some_and(|v| v.to_ascii_lowercase().contains("pia"))
-                })
+                value_str(j, "command")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("piawireguard"))
             })
             .collect();
         if !plausibly_pia(t, &pia) {
@@ -719,26 +718,20 @@ impl Healer<'_> {
                 "no cron job runs PIAWireguard.py, and the OPNsense API cannot run a configd action on demand. Install its configd action (actions_piawireguard.conf) and add the job in System > Settings > Cron, or run /conf/PIAWireguard.py from the firewall shell".to_string(),
             ));
         }
-        let disabled: Vec<String> = pia
-            .iter()
-            .filter(|j| !j.get("enabled").is_some_and(truthy))
-            .filter_map(|j| value_str(j, "uuid"))
-            .collect();
-        if disabled.is_empty() {
+        if pia.iter().any(|j| j.get("enabled").is_some_and(truthy)) {
             return Ok(Some(
                 "the PIAWireguard cron job is enabled yet the tunnel stays stale, so PIAWireguard.py itself is failing (for example TLS verification of the PIA meta server). The API cannot run it on demand or show its output: run /conf/PIAWireguard.py from the firewall shell".to_string(),
             ));
         }
-        let mut changed = false;
-        for uuid in disabled {
-            changed |= self
+        // Enable one job only: extra disabled matches are likely duplicates the operator turned off.
+        if let Some(uuid) = pia.iter().find_map(|j| value_str(j, "uuid"))
+            && self
                 .post(
                     "enable PIAWireguard cron job",
                     &format!("cron/settings/toggle_job/{uuid}/1"),
                 )
-                .await?;
-        }
-        if changed {
+                .await?
+        {
             self.post("apply cron", "cron/service/reconfigure").await?;
             return Ok(None);
         }
@@ -805,7 +798,10 @@ fn plausibly_pia(t: &VpnTunnel, pia_jobs: &[&Value]) -> bool {
         .instance
         .iter()
         .chain(t.gateways.iter().map(|g| &g.name))
-        .any(|n| n.to_ascii_lowercase().contains("pia"));
+        .any(|n| {
+            n.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w.eq_ignore_ascii_case("pia"))
+        });
     let names: Vec<String> = t
         .instance
         .iter()
@@ -1250,7 +1246,7 @@ mod tests {
                 "GET",
                 CRON_JOBS,
                 ok(json!({"rows": [
-                    {"uuid": "c1", "enabled": "0", "command": "PIA WireGuard monitor", "description": "pia"},
+                    {"uuid": "c1", "enabled": "0", "command": "/usr/local/bin/python3 /conf/PIAWireguard.py"},
                     {"uuid": "c2", "enabled": "1", "command": "Firmware update check"},
                 ]})),
             ),
@@ -1304,6 +1300,77 @@ mod tests {
         );
         let shell = t.needs_shell.as_deref().unwrap();
         assert!(shell.contains("/conf/PIAWireguard.py"), "{shell}");
+    }
+
+    fn heal_with_cron(jobs: Value) -> (VpnHealReport, Vec<(String, String)>) {
+        let mut routes = read_routes(STALE_AT, "1");
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "toggle_server/srv-4/0", denied()),
+            ("GET", CRON_JOBS, ok(json!({ "rows": jobs }))),
+            ("POST", "cron/settings/toggle_job/c1/1", reply("Enabled")),
+            ("POST", "cron/settings/toggle_job/c2/1", reply("Enabled")),
+            ("POST", "cron/service/reconfigure", reply("ok")),
+        ]);
+        let (r, calls) = heal_with(routes, Some("wg4"));
+        (r.unwrap(), calls)
+    }
+
+    fn cron_posts(calls: &[(String, String)]) -> Vec<String> {
+        posts(calls)
+            .into_iter()
+            .filter(|p| p.starts_with("cron/"))
+            .collect()
+    }
+
+    #[test]
+    fn heal_leaves_a_non_pia_cron_job_alone() {
+        let (r, calls) = heal_with_cron(json!([
+            {"uuid": "c1", "enabled": "0", "command": "rsync", "description": "Olympia NAS rsync"},
+        ]));
+        assert!(cron_posts(&calls).is_empty());
+        let shell = r.tunnels[0].needs_shell.as_deref().unwrap();
+        assert!(shell.contains("no cron job"), "{shell}");
+    }
+
+    #[test]
+    fn heal_enables_nothing_when_a_pia_cron_job_is_already_enabled() {
+        let (r, calls) = heal_with_cron(json!([
+            {"uuid": "c1", "enabled": "0", "command": "/conf/PIAWireguard.py"},
+            {"uuid": "c2", "enabled": "1", "command": "/conf/PIAWireguard.py"},
+        ]));
+        assert!(cron_posts(&calls).is_empty());
+        let shell = r.tunnels[0].needs_shell.as_deref().unwrap();
+        assert!(
+            shell.contains("is enabled yet the tunnel stays stale"),
+            "{shell}"
+        );
+    }
+
+    #[test]
+    fn heal_enables_only_the_first_disabled_pia_cron_job() {
+        let (r, calls) = heal_with_cron(json!([
+            {"uuid": "c1", "enabled": "0", "command": "/conf/PIAWireguard.py"},
+            {"uuid": "c2", "enabled": "0", "command": "/conf/PIAWireguard.py"},
+        ]));
+        assert_eq!(
+            cron_posts(&calls),
+            ["cron/settings/toggle_job/c1/1", "cron/service/reconfigure"]
+        );
+        assert_eq!(r.tunnels[0].needs_shell, None);
+    }
+
+    #[test]
+    fn plausibly_pia_needs_pia_as_a_whole_word() {
+        let h = health_with_show(json!([]));
+        let mut t = wg4(&h).clone();
+        t.gateways.clear();
+        t.instance = Some("olympia".to_string());
+        assert!(!plausibly_pia(&t, &[]));
+        t.instance = Some("PIA_Vancouver".to_string());
+        assert!(plausibly_pia(&t, &[]));
+        t.instance = Some("wg-pia".to_string());
+        assert!(plausibly_pia(&t, &[]));
     }
 
     fn heal_error(r: Result<VpnHealReport, OpnsenseError>) -> String {
