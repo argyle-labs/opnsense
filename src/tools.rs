@@ -646,12 +646,14 @@ fn default_settle_secs() -> u64 {
     15
 }
 
-/// [MUTATES STATE] Heal stale WireGuard tunnels: reconfigure WireGuard, then
-/// disable/re-enable only that instance, re-checking the handshake after each;
-/// then enable a disabled PIAWireguard cron job, or report that only a shell
-/// can fix it. Never touches gateways or the default route, and refuses to bounce
-/// a tunnel unless gateways and rules were readable and its gateway is neither
-/// default/upstream nor possibly in a gateway group. `dryRun` previews.
+/// [MUTATES STATE] Heal stale WireGuard tunnels: reconfigure WireGuard once per
+/// run, then disable/re-enable only that instance, re-checking the handshake after
+/// each; then enable a disabled PIAWireguard cron job, or report that only a shell
+/// can fix it. Reconfigure spans all instances but restarts only one whose config
+/// changed or whose interface is missing, so a bounce restarts only the bounced
+/// instance. Never writes gateways or routes, and refuses to bounce a tunnel unless
+/// gateways and rules were readable and its gateway is neither default/upstream nor
+/// possibly in a gateway group. `dryRun` previews.
 #[orca_tool(
     domain = "opnsense",
     verb = "vpn.heal",

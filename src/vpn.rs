@@ -539,6 +539,8 @@ struct Healer<'a> {
     cfg: &'a Config,
     opts: &'a HealOptions<'a>,
     steps: Vec<VpnHealStep>,
+    /// Outcome of the one shared reconfigure, sent before the first target's bounce.
+    applied: Option<bool>,
 }
 
 impl Healer<'_> {
@@ -598,9 +600,17 @@ impl Healer<'_> {
             .map(|t| now.saturating_sub(t)))
     }
 
+    /// Sent once per heal run: `wireguard configure` only restarts instances
+    /// whose rendered config changed, so repeating it with nothing changed is a no-op.
     async fn reconfigure(&mut self) -> Result<bool, OpnsenseError> {
-        self.post("reconfigure WireGuard", "wireguard/service/reconfigure")
-            .await
+        if let Some(applied) = self.applied {
+            return Ok(applied);
+        }
+        let applied = self
+            .post("reconfigure WireGuard", "wireguard/service/reconfigure")
+            .await?;
+        self.applied = Some(applied);
+        Ok(applied)
     }
 
     /// [`Self::post`], but a `"result":"failed"` reply is an error.
@@ -836,7 +846,7 @@ fn plausibly_pia(t: &VpnTunnel, pia_jobs: &[&Value]) -> bool {
         })
 }
 
-/// Heal stale outbound tunnels: reconfigure WireGuard, then bounce the one instance,
+/// Heal stale outbound tunnels: reconfigure WireGuard once, then bounce the one instance,
 /// then fall back to the PIAWireguard cron job. Never writes gateways or routes.
 pub async fn heal_vpn(
     client: &reqwest::Client,
@@ -885,6 +895,7 @@ pub async fn heal_vpn(
         cfg,
         opts,
         steps: Vec::new(),
+        applied: None,
     };
     let mut tunnels = Vec::new();
     for t in &targets {
@@ -1287,6 +1298,26 @@ mod tests {
         let t = &r.tunnels[0];
         assert!(!t.healed);
         assert_eq!(t.needs_shell, None);
+    }
+
+    #[test]
+    fn heal_reconfigures_once_for_every_target() {
+        let mut routes = read_routes(STALE_AT, "1");
+        let mut both_stale = show(STALE_AT);
+        both_stale["rows"][2]["latest-handshake"] = json!(STALE_AT);
+        routes[0].2 = ok(both_stale);
+        routes.extend([
+            ("POST", "wireguard/service/reconfigure", reply("ok")),
+            ("POST", "/0", denied()),
+            ("GET", CRON_JOBS, ok(json!({"rows": []}))),
+        ]);
+        let (r, calls) = heal_with(routes, None);
+        assert_eq!(r.unwrap().tunnels.len(), 2);
+        let reconfigures = posts(&calls)
+            .iter()
+            .filter(|p| *p == "wireguard/service/reconfigure")
+            .count();
+        assert_eq!(reconfigures, 1);
     }
 
     #[test]
