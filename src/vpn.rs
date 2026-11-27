@@ -299,11 +299,15 @@ fn rule_uses_gateway(rule_gateway: &str, name: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(' '))
 }
 
+fn routing_rule(rule: &Value) -> bool {
+    rule.get("enabled").is_none_or(truthy)
+        && value_str(rule, "action").is_none_or(|a| a.eq_ignore_ascii_case("pass"))
+}
+
 fn policy_routes(rules: &[Value], aliases: &[Value], gateway: &str) -> Vec<PolicyRoute> {
     rules
         .iter()
-        .filter(|r| r.get("enabled").is_none_or(truthy))
-        .filter(|r| value_str(r, "action").is_none_or(|a| a.eq_ignore_ascii_case("pass")))
+        .filter(|r| routing_rule(r))
         .filter(|r| value_str(r, "gateway").is_some_and(|g| rule_uses_gateway(&g, gateway)))
         .map(|r| {
             let source = value_str(r, "source_net").unwrap_or_else(|| "any".to_string());
@@ -341,7 +345,7 @@ fn group_gateways(rules: &[Value], known: &[Value]) -> Vec<String> {
     let names: Vec<String> = known.iter().filter_map(|g| value_str(g, "name")).collect();
     rules
         .iter()
-        .filter(|r| r.get("enabled").is_none_or(truthy))
+        .filter(|r| routing_rule(r))
         .filter_map(|r| value_str(r, "gateway"))
         .filter(|g| !g.is_empty())
         .filter(|g| !names.iter().any(|n| rule_uses_gateway(g, n)))
@@ -1381,11 +1385,7 @@ mod tests {
     fn heal_stops_after_a_denied_recheck() {
         let mut routes = read_routes(STALE_AT, "1");
         routes[0].2 = vec![(200, show(STALE_AT).to_string()), (403, String::new())];
-        routes.extend([
-            ("POST", "wireguard/service/reconfigure", reply("ok")),
-            ("POST", "toggle_server/srv-4/0", denied()),
-            ("GET", CRON_JOBS, ok(json!({"rows": []}))),
-        ]);
+        routes.push(("POST", "wireguard/service/reconfigure", reply("ok")));
         let (r, calls) = heal_with(routes, Some("wg4"));
         let r = r.unwrap();
         let t = &r.tunnels[0];
@@ -1411,6 +1411,18 @@ mod tests {
         );
         assert_eq!(posts(&calls), ["wireguard/service/reconfigure"]);
         assert!(!calls.iter().any(|(_, p)| p.contains("cron/")));
+    }
+
+    #[test]
+    fn non_pass_rules_with_unknown_gateways_are_not_groups() {
+        let known = [json!({"name": "WG_GW"})];
+        let rules = [
+            json!({"enabled": "1", "action": "block", "gateway": "STALE_GW"}),
+            json!({"enabled": "1", "action": "reject", "gateway": "STALE_GW"}),
+            json!({"enabled": "1", "action": "pass", "gateway": "PIA_FAILOVER"}),
+        ];
+        assert_eq!(group_gateways(&rules, &known), ["PIA_FAILOVER"]);
+        assert!(group_gateways(&rules[..2], &known).is_empty());
     }
 
     #[test]
