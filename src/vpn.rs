@@ -369,7 +369,7 @@ fn group_relates(group: &str, names: &[&str]) -> bool {
     names.iter().any(|n| !name_tokens(n).is_disjoint(&group))
 }
 
-fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String> {
+fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway], names: &[&str]) -> Option<String> {
     let Some(known) = views.gateways.as_ref() else {
         return Some(
             "gateways unreadable (needs System: Gateways); refusing to bounce".to_string(),
@@ -387,8 +387,17 @@ fn bounce_refusal(views: &VpnViews, gateways: &[TunnelGateway]) -> Option<String
                 .to_string(),
         );
     };
-    group_gateways(rules, known).into_iter().next().map(|g| {
-        format!("rules route via {g}, which may be a gateway group containing this tunnel; refusing to bounce")
+    let groups = group_gateways(rules, known);
+    if let Some(g) = groups.iter().find(|g| group_relates(g, names)) {
+        return Some(format!(
+            "rules route via {g}, which may be a gateway group containing this tunnel; refusing to bounce"
+        ));
+    }
+    (!groups.is_empty()).then(|| {
+        format!(
+            "rules route via groups {}; membership unreadable, refusing to bounce",
+            groups.join(", ")
+        )
     })
 }
 
@@ -492,10 +501,10 @@ pub fn vpn_health(
                 Vec::new()
             };
             let instance = server.and_then(|s| value_str(s, "name"));
+            let mut names: Vec<&str> = gateways.iter().map(|g| g.name.as_str()).collect();
+            names.push(&device);
+            names.extend(instance.as_deref());
             let possibly_stranded = if stale == Some(true) && role == TunnelRole::Outbound {
-                let mut names: Vec<&str> = gateways.iter().map(|g| g.name.as_str()).collect();
-                names.push(&device);
-                names.extend(instance.as_deref());
                 group_routes
                     .iter()
                     .filter(|r| group_relates(&r.gateway, &names))
@@ -504,7 +513,7 @@ pub fn vpn_health(
             } else {
                 Vec::new()
             };
-            let bounce_refused = bounce_refusal(&views, &gateways);
+            let bounce_refused = bounce_refusal(&views, &gateways, &names);
             VpnTunnel {
                 instance,
                 uuid: server.and_then(|s| value_str(s, "uuid")),
@@ -2152,5 +2161,18 @@ mod tests {
         assert!(posts(&calls).is_empty());
         let (r, _) = heal_with(read_routes(NOW - 5, "0"), Some("wg9"));
         assert!(matches!(r, Err(OpnsenseError::NotFound { .. })));
+    }
+
+    #[test]
+    fn bounce_refusal_names_the_group_related_to_the_tunnel() {
+        let rule = |gw: &str| json!({"gateway": gw, "enabled": "1", "action": "pass"});
+        let views = VpnViews {
+            gateways: Some(vec![json!({"name": "WAN_GW"})]),
+            rules: Some(vec![rule("HOME_FAILOVER"), rule("VANCOUVER_GROUP")]),
+            ..Default::default()
+        };
+        let msg = bounce_refusal(&views, &[], &["WG_VANCOUVER_GW", "wg1"]).unwrap();
+        assert!(msg.contains("VANCOUVER_GROUP"), "{msg}");
+        assert!(!msg.contains("HOME_FAILOVER"), "{msg}");
     }
 }
