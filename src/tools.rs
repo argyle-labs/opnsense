@@ -890,7 +890,10 @@ mod tests {
 
     fn refused<T: std::fmt::Debug>(r: Result<T>) {
         let e = r.unwrap_err().to_string();
-        assert!(e.contains("admin") && e.contains("dry run"), "{e}");
+        assert!(
+            e.contains("permission denied (ref ") && !e.contains("admin"),
+            "{e}"
+        );
     }
 
     /// Every mutating verb refuses non-admin callers before reading anything,
