@@ -675,12 +675,14 @@ async fn opnsense_vpn_heal(args: VpnHealArgs, ctx: &ToolCtx) -> Result<VpnHealRe
 }
 
 /// Probe each tool's read endpoint and report which OPNsense privileges the API
-/// key lacks (a 403 on the probe).
+/// key lacks (a 403 on the probe), with the UI steps that grant them.
 #[orca_tool(domain = "opnsense", verb = "privileges", role = "any")]
 async fn opnsense_privileges(args: EndpointArgs, _ctx: &ToolCtx) -> Result<PrivilegeReport> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
-    Ok(crate::check_privileges(&client, &cfg).await?)
+    let mut report = crate::check_privileges(&client, &cfg).await?;
+    report.action_required = crate::grant_steps(&args.name, &report.missing);
+    Ok(report)
 }
 
 /// List the user-defined destination NAT (port-forward) rules.

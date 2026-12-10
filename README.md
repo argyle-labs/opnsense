@@ -93,7 +93,7 @@ OPNsense checks every API call against the privileges of the user that owns the 
 
 Privilege names come from the opnsense/core master ACL files: [Unbound](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Unbound/ACL/ACL.xml), [Kea](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Kea/ACL/ACL.xml), [Wireguard](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml), [Diagnostics](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Diagnostics/ACL/ACL.xml), [Core](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml), [Firewall](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Firewall/ACL/ACL.xml), [Cron](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Cron/ACL/ACL.xml).
 
-`orca opnsense.privileges --name <endpoint>` probes each tool's read endpoint and lists the privileges that came back 403. A 403 from any tool names the endpoint and the privilege it needs.
+`orca opnsense.privileges --name <endpoint>` probes each tool's read endpoint and lists the privileges that came back 403, with `actionRequired`: the UI path that grants each one. orca keeps it as a pending action item (`orca action list`, and the Actions page in the web UI); marking it done re-runs the probe. A 403 from any tool names the endpoint and the privilege it needs. Setting up the API user with every privilege: [docs/opnsense-setup.md](docs/opnsense-setup.md#part-14-orca-api-user).
 
 ### VPN tunnel health
 

@@ -66,6 +66,7 @@ WireGuard private keys are stored in `.env` (gitignored) in this repo root.
     - [Network Architecture](#network-architecture)
     - [Implementation](#implementation)
   - [Part 13: Upgrading OPNsense](#part-13-upgrading-opnsense)
+  - [Part 14: orca API User](#part-14-orca-api-user)
   - [Troubleshooting](#troubleshooting)
 
 ---
@@ -1183,6 +1184,32 @@ After upgrade, verify:
 - DHCP leases active: **Services > DHCPv4 > Leases**
 - Firewall rules intact: **Firewall > Rules**
 - DNS resolving: from a LAN host, `nslookup <your-domain> <ip>`
+
+---
+
+## Part 14: orca API User
+
+orca's opnsense plugin calls the API with a key owned by a dedicated user. Create it once and give it every privilege the plugin uses:
+
+1. **System > Access > Users** → **+**: username `orca`, scrambled password, no shell.
+2. Edit `orca` → **Assigned Privileges** → tick each privilege below → **Save**.
+3. Edit `orca` → **API keys** → **+**. Register the key and secret as the opnsense endpoint in orca.
+
+| Privilege | Used by |
+|---|---|
+| Services: Unbound | host overrides, DNS-over-TLS upstreams, status |
+| Services: DHCP: Kea(v4) | DHCP reservations |
+| VPN: WireGuard: Status | handshakes, VPN health |
+| VPN: WireGuard: Configuration | VPN health and heal |
+| System: Gateways | VPN health |
+| Firewall: Rules [new] | VPN health |
+| Firewall: Aliases | VPN health, forwarded port |
+| Firewall: NAT: Destination NAT | port forwards |
+| System: Settings: Cron | VPN heal |
+| Diagnostics: Netflow configuration | netflow health and repair |
+| Status: Services | netflow repair |
+
+The plugin's `PRIVILEGES` table (`src/lib.rs`) is the source of this list; the [README](../README.md#api-privileges) maps each tool to its endpoints. `orca opnsense.privileges --name <endpoint>` checks the key: every privilege that comes back 403 becomes a pending orca action item with the UI path that grants it, and marking it done re-runs the check.
 
 ---
 
