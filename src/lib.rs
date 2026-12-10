@@ -1234,13 +1234,62 @@ pub struct PrivilegeCheck {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PrivilegeReport {
     pub checks: Vec<PrivilegeCheck>,
     /// Distinct privileges denied with a 403, to grant to the API key's user/group.
     pub missing: Vec<String>,
     /// Endpoints whose probe failed for a reason other than a 403.
     pub unknown: Vec<String>,
+    /// The grants that close every missing privilege, as orca manual steps;
+    /// orca keeps them as a pending action item.
+    #[serde(
+        rename = "actionRequired",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub action_required: Option<Value>,
+}
+
+/// Manual steps granting `missing` to the API key's user in the OPNsense UI,
+/// checked by re-running `opnsense.privileges` on `endpoint`.
+pub fn grant_steps(endpoint: &str, missing: &[String]) -> Option<Value> {
+    let grantable: Vec<&String> = missing
+        .iter()
+        .filter(|p| p.as_str() != UNKNOWN_PRIVILEGE && !p.is_empty())
+        .collect();
+    if grantable.is_empty() {
+        return None;
+    }
+    let steps: Vec<Value> = grantable
+        .iter()
+        .map(|p| {
+            json!({
+                "title": format!("Grant \"{p}\""),
+                "detail": format!(
+                    "System > Access > Users (or the user's group in Groups) > edit orca's API user > Assigned Privileges > tick \"{p}\" > Save"
+                ),
+                "host": format!("the OPNsense web UI of endpoint '{endpoint}'"),
+                "runAs": "an OPNsense admin",
+            })
+        })
+        .collect();
+    let names: Vec<&str> = grantable.iter().map(|p| p.as_str()).collect();
+    Some(json!({
+        "type": "manual",
+        "reason": format!("orca's OPNsense API user lacks {}", names.join(", ")),
+        "missingAccess": {
+            "type": "permission",
+            "principal": "orca's OPNsense API user",
+            "privilege": names.join(", "),
+            "path": "System > Access > Users > Assigned Privileges",
+        },
+        "steps": steps,
+        "completion": {
+            "check": { "tool": "opnsense.privileges", "args": { "name": endpoint } }
+        },
+        "unblocks": "the opnsense tools that need these privileges",
+    }))
 }
 
 fn probe_failure(e: &OpnsenseError) -> String {
@@ -1289,6 +1338,7 @@ pub async fn check_privileges(
         checks,
         missing,
         unknown,
+        action_required: None,
     })
 }
 
@@ -1762,6 +1812,25 @@ mod tests {
             api_error("https://host/api/system/x", 403, "no".into()),
             OpnsenseError::Api { status: 403, .. }
         ));
+    }
+
+    #[test]
+    fn grant_steps_name_each_known_privilege_and_recheck() {
+        let missing = vec![
+            "Services: DHCP: Kea(v4)".to_string(),
+            UNKNOWN_PRIVILEGE.to_string(),
+        ];
+        let v = grant_steps("fw", &missing).unwrap();
+        assert_eq!(v["type"], "manual");
+        assert_eq!(v["steps"].as_array().unwrap().len(), 1);
+        assert!(
+            v["steps"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("tick \"Services: DHCP: Kea(v4)\"")
+        );
+        assert_eq!(v["completion"]["check"]["tool"], "opnsense.privileges");
+        assert_eq!(grant_steps("fw", &[UNKNOWN_PRIVILEGE.to_string()]), None);
     }
 
     #[test]
