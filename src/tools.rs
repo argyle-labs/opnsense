@@ -101,8 +101,13 @@ pub struct EndpointArgs {
     pub name: String,
 }
 
-/// Read an OPNsense appliance's Unbound resolver run state.
-#[orca_tool(domain = "opnsense", verb = "status", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-72ac-a0c0-79a007f2e0d1",
+    domain = "opnsense",
+    verb = "status",
+    role = "any",
+    description = "Read an OPNsense appliance's Unbound resolver run state."
+)]
 async fn opnsense_status(args: EndpointArgs, _ctx: &ToolCtx) -> Result<ServiceState> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -123,9 +128,9 @@ pub struct ReconfigureArgs {
     pub module: Module,
 }
 
-/// [MUTATES STATE] Apply staged settings for a module so they
-/// take effect. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7aff-9eeb-96c848dd656c",
+    description = "[MUTATES STATE] Apply staged settings for a module so they take effect. `dryRun` previews.",
     domain = "opnsense",
     verb = "reconfigure",
     role = "admin",
@@ -145,8 +150,13 @@ async fn opnsense_reconfigure(args: ReconfigureArgs, ctx: &ToolCtx) -> Result<Re
 // opnsense.unbound.hostoverride.{list,set,delete}
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// List every Unbound host override configured on an OPNsense appliance.
-#[orca_tool(domain = "opnsense", verb = "unbound.hostoverride.list", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-7fed-9c1a-4a815d39cf50",
+    domain = "opnsense",
+    verb = "unbound.hostoverride.list",
+    role = "any",
+    description = "List every Unbound host override configured on an OPNsense appliance."
+)]
 async fn opnsense_hostoverride_list(
     args: EndpointArgs,
     _ctx: &ToolCtx,
@@ -178,10 +188,9 @@ pub struct HostOverrideArgs {
     pub description: String,
 }
 
-/// [MUTATES STATE] Point `hostname.domain` at `server`,
-/// upserting the matching override in place, then reconfigure Unbound. An
-/// unchanged override is left alone. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-77f7-809c-595dbb2afcb5",
+    description = "[MUTATES STATE] Point `hostname.domain` at `server`, upserting the matching override in place, then reconfigure Unbound. An unchanged override is left alone. `dryRun` previews.",
     domain = "opnsense",
     verb = "unbound.hostoverride.set",
     role = "admin",
@@ -237,9 +246,9 @@ pub struct HostOverrideKeyArgs {
     pub domain: String,
 }
 
-/// [MUTATES STATE] Delete the host override for
-/// `(hostname, domain)`, then reconfigure Unbound. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7790-93a0-4e90c7ca20db",
+    description = "[MUTATES STATE] Delete the host override for `(hostname, domain)`, then reconfigure Unbound. `dryRun` previews.",
     domain = "opnsense",
     verb = "unbound.hostoverride.delete",
     role = "admin",
@@ -276,8 +285,13 @@ async fn hostoverride_delete(
 // opnsense.unbound.dot.{list,set,delete}
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// List every Unbound DNS-over-TLS upstream on an OPNsense appliance.
-#[orca_tool(domain = "opnsense", verb = "unbound.dot.list", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-770b-82d3-6a59cc70162b",
+    domain = "opnsense",
+    verb = "unbound.dot.list",
+    role = "any",
+    description = "List every Unbound DNS-over-TLS upstream on an OPNsense appliance."
+)]
 async fn opnsense_dot_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<DotUpstream>> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -306,10 +320,9 @@ pub struct DotArgs {
     pub description: String,
 }
 
-/// [MUTATES STATE] Upsert a DoT upstream keyed on
-/// `(server, domain)`, then reconfigure Unbound. An unchanged upstream is left
-/// alone. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-77b6-b575-a29e2cd93874",
+    description = "[MUTATES STATE] Upsert a DoT upstream keyed on `(server, domain)`, then reconfigure Unbound. An unchanged upstream is left alone. `dryRun` previews.",
     domain = "opnsense",
     verb = "unbound.dot.set",
     role = "admin",
@@ -362,9 +375,9 @@ pub struct DotKeyArgs {
     pub domain: String,
 }
 
-/// [MUTATES STATE] Delete the DoT upstream for
-/// `(server, domain)`, then reconfigure Unbound. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7544-a820-a7f90d933886",
+    description = "[MUTATES STATE] Delete the DoT upstream for `(server, domain)`, then reconfigure Unbound. `dryRun` previews.",
     domain = "opnsense",
     verb = "unbound.dot.delete",
     role = "admin",
@@ -397,8 +410,13 @@ async fn dot_delete(
 // opnsense.dhcp.reservation.{list,set,delete}
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// List every Kea DHCPv4 reservation on an OPNsense appliance.
-#[orca_tool(domain = "opnsense", verb = "dhcp.reservation.list", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-73dd-a9ce-f17a1e4ff0d1",
+    domain = "opnsense",
+    verb = "dhcp.reservation.list",
+    role = "any",
+    description = "List every Kea DHCPv4 reservation on an OPNsense appliance."
+)]
 async fn opnsense_reservation_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Reservation>> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -427,10 +445,9 @@ pub struct ReservationArgs {
     pub description: String,
 }
 
-/// [MUTATES STATE] Upsert a MAC->IP reservation keyed on the
-/// MAC, then reconfigure Kea DHCP. An unchanged reservation is left alone.
-/// `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7d41-beff-d808d1274c96",
+    description = "[MUTATES STATE] Upsert a MAC->IP reservation keyed on the MAC, then reconfigure Kea DHCP. An unchanged reservation is left alone. `dryRun` previews.",
     domain = "opnsense",
     verb = "dhcp.reservation.set",
     role = "admin",
@@ -482,9 +499,9 @@ pub struct ReservationKeyArgs {
     pub hw_address: String,
 }
 
-/// [MUTATES STATE] Delete the reservation for a MAC, then
-/// reconfigure Kea DHCP. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7598-984b-ed22ab31a76f",
+    description = "[MUTATES STATE] Delete the reservation for a MAC, then reconfigure Kea DHCP. `dryRun` previews.",
     domain = "opnsense",
     verb = "dhcp.reservation.delete",
     role = "admin",
@@ -532,10 +549,13 @@ pub struct PiaForwardedPortArgs {
     pub alias: Option<String>,
 }
 
-/// Return the port the PIA firewall alias currently holds, as written by the PIA
-/// WireGuard script. NOT verified against PIA: the value can be stale (the script
-/// may not have run or may have failed); empty aliases error.
-#[orca_tool(domain = "opnsense", verb = "pia.forwarded_port", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-75a0-b732-c2d68a2ef3e9",
+    domain = "opnsense",
+    verb = "pia.forwarded_port",
+    role = "any",
+    description = "Return the port the PIA firewall alias currently holds, as written by the PIA WireGuard script. NOT verified against PIA: the value can be stale (the script may not have run or may have failed); empty aliases error."
+)]
 async fn opnsense_pia_forwarded_port(
     args: PiaForwardedPortArgs,
     _ctx: &ToolCtx,
@@ -560,8 +580,13 @@ fn default_stale_after_secs() -> u64 {
     180
 }
 
-/// Report each WireGuard peer's last-handshake age and flag stale tunnels.
-#[orca_tool(domain = "opnsense", verb = "wireguard.handshakes", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-7563-aed2-c9267f01d817",
+    domain = "opnsense",
+    verb = "wireguard.handshakes",
+    role = "any",
+    description = "Report each WireGuard peer's last-handshake age and flag stale tunnels."
+)]
 async fn opnsense_wireguard_handshakes(
     args: WireguardHandshakesArgs,
     _ctx: &ToolCtx,
@@ -571,17 +596,22 @@ async fn opnsense_wireguard_handshakes(
     Ok(crate::wireguard_handshakes(&client, &cfg, args.stale_after_secs, unix_now()).await?)
 }
 
-/// Report NetFlow capture and local collection state plus flowd/flowd_aggregate liveness.
-#[orca_tool(domain = "opnsense", verb = "netflow.health", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-74ab-8bfb-ed56599e8ad6",
+    domain = "opnsense",
+    verb = "netflow.health",
+    role = "any",
+    description = "Report NetFlow capture and local collection state plus flowd/flowd_aggregate liveness."
+)]
 async fn opnsense_netflow_health(args: EndpointArgs, _ctx: &ToolCtx) -> Result<NetflowHealth> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
     Ok(crate::read_netflow_health(&client, &cfg).await?)
 }
 
-/// [MUTATES STATE] Re-enable NetFlow local collection when disabled and restart
-/// stopped flowd/flowd_aggregate services. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7490-b24f-aa412107da25",
+    description = "[MUTATES STATE] Re-enable NetFlow local collection when disabled and restart stopped flowd/flowd_aggregate services. `dryRun` previews.",
     domain = "opnsense",
     verb = "netflow.repair",
     role = "admin",
@@ -613,10 +643,13 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
-/// Report each WireGuard tunnel's handshake age and staleness, the gateways on
-/// it with their monitor state, and the policy rules (and hosts) routed through
-/// it. Denied or missing endpoints become findings naming the privilege.
-#[orca_tool(domain = "opnsense", verb = "vpn.health", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-7cec-847e-81a600e155ba",
+    domain = "opnsense",
+    verb = "vpn.health",
+    role = "any",
+    description = "Report each WireGuard tunnel's handshake age and staleness, the gateways on it with their monitor state, and the policy rules (and hosts) routed through it. Denied or missing endpoints become findings naming the privilege."
+)]
 async fn opnsense_vpn_health(args: VpnHealthArgs, _ctx: &ToolCtx) -> Result<VpnHealth> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -646,15 +679,9 @@ fn default_settle_secs() -> u64 {
     15
 }
 
-/// [MUTATES STATE] Heal stale WireGuard tunnels: reconfigure WireGuard once per
-/// run, then disable/re-enable only that instance, re-checking the handshake after
-/// each; then enable a disabled PIAWireguard cron job, or report that only a shell
-/// can fix it. Reconfigure spans all instances but restarts only one whose config
-/// changed or whose interface is missing, so a bounce restarts only the bounced
-/// instance. Never writes gateways or routes, and refuses to bounce a tunnel unless
-/// gateways and rules were readable and its gateway is neither default/upstream nor
-/// possibly in a gateway group. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7b7c-9650-7a88346ba6d4",
+    description = "[MUTATES STATE] Heal stale WireGuard tunnels: reconfigure WireGuard once per run, then disable/re-enable only that instance, re-checking the handshake after each; then enable a disabled PIAWireguard cron job, or report that only a shell can fix it. Reconfigure spans all instances but restarts only one whose config changed or whose interface is missing, so a bounce restarts only the bounced instance. Never writes gateways or routes, and refuses to bounce a tunnel unless gateways and rules were readable and its gateway is neither default/upstream nor possibly in a gateway group. `dryRun` previews.",
     domain = "opnsense",
     verb = "vpn.heal",
     role = "admin",
@@ -674,9 +701,13 @@ async fn opnsense_vpn_heal(args: VpnHealArgs, ctx: &ToolCtx) -> Result<VpnHealRe
     Ok(crate::vpn::heal_vpn(&client, &cfg, &opts).await?)
 }
 
-/// Probe each tool's read endpoint and report which OPNsense privileges the API
-/// key lacks (a 403 on the probe), with the UI steps that grant them.
-#[orca_tool(domain = "opnsense", verb = "privileges", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-76a9-a7d6-112f3235a3e2",
+    domain = "opnsense",
+    verb = "privileges",
+    role = "any",
+    description = "Probe each tool's read endpoint and report which OPNsense privileges the API key lacks (a 403 on the probe), with the UI steps that grant them."
+)]
 async fn opnsense_privileges(args: EndpointArgs, _ctx: &ToolCtx) -> Result<PrivilegeReport> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -685,8 +716,13 @@ async fn opnsense_privileges(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Privi
     Ok(report)
 }
 
-/// List the user-defined destination NAT (port-forward) rules.
-#[orca_tool(domain = "opnsense", verb = "nat.forward.list", role = "any")]
+#[orca_tool(
+    id = "01a267d5-2d48-7d34-ab94-e757b4476294",
+    domain = "opnsense",
+    verb = "nat.forward.list",
+    role = "any",
+    description = "List the user-defined destination NAT (port-forward) rules."
+)]
 async fn opnsense_nat_forward_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<PortForward>> {
     let cfg = resolve_config(&args.name).await?;
     let client = cfg.build_client()?;
@@ -761,19 +797,9 @@ fn default_filter_rule() -> FilterRule {
     FilterRule::Pass
 }
 
-/// [MUTATES STATE] Upsert an orca-owned (`orca:`-prefixed) port-forward keyed
-/// by description. An existing rule is snapshotted (`get_rule`) before it is
-/// changed; if apply or the post-apply health check fails, orca undoes the
-/// write (delete the created rule, or restore the snapshot) and re-applies,
-/// reporting whether that worked (`compensated`). The health check only proves
-/// the OPNsense API still answers orca, not that the forward works from WAN. OPNsense has no rollback for NAT, so
-/// `rollback_protected` is always false. An unchanged rule is left alone. Only
-/// an exact `wan` is WAN: if the current or desired interface is anything else
-/// (`opt*` and multi-interface rules included) `allow_unprotected` is
-/// required, and management ports (22/80/443 plus
-/// the endpoint's `management_ports`) may only forward to a literal host that
-/// is not a firewall address. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-7fb0-a1fb-3b2bb0f7cef1",
+    description = "[MUTATES STATE] Upsert an orca-owned (`orca:`-prefixed) port-forward keyed by description. An existing rule is snapshotted (`get_rule`) before it is changed; if apply or the post-apply health check fails, orca undoes the write (delete the created rule, or restore the snapshot) and re-applies, reporting whether that worked (`compensated`). The health check only proves the OPNsense API still answers orca, not that the forward works from WAN. OPNsense has no rollback for NAT, so `rollback_protected` is always false. An unchanged rule is left alone. Only an exact `wan` is WAN: if the current or desired interface is anything else (`opt*` and multi-interface rules included) `allow_unprotected` is required, and management ports (22/80/443 plus the endpoint's `management_ports`) may only forward to a literal host that is not a firewall address. `dryRun` previews.",
     domain = "opnsense",
     verb = "nat.forward.set",
     role = "admin",
@@ -828,12 +854,9 @@ pub struct NatForwardKeyArgs {
     pub allow_unprotected: bool,
 }
 
-/// [MUTATES STATE] Delete the orca-owned port-forward with this description,
-/// snapshotting it first and re-adding the snapshot (under a new uuid) if
-/// apply or the API health check fails. A rule on any interface but exactly `wan` (`opt*` and
-/// multi-interface included) needs `allow_unprotected`. An absent rule is a
-/// no-op. `dryRun` previews.
 #[orca_tool(
+    id = "01a267d5-2d48-770f-8d77-6bc746ed49da",
+    description = "[MUTATES STATE] Delete the orca-owned port-forward with this description, snapshotting it first and re-adding the snapshot (under a new uuid) if apply or the API health check fails. A rule on any interface but exactly `wan` (`opt*` and multi-interface included) needs `allow_unprotected`. An absent rule is a no-op. `dryRun` previews.",
     domain = "opnsense",
     verb = "nat.forward.delete",
     role = "admin",
