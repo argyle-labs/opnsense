@@ -883,24 +883,11 @@ async fn opnsense_nat_forward_delete(
 mod tests {
     use super::*;
     use plugin_toolkit::contract::CallerIdentity;
-    use plugin_toolkit::contract::config::{Config as OrcaConfig, Model, Ports};
+    use plugin_toolkit::contract::config::Config as OrcaConfig;
     use std::sync::Arc;
 
     fn ctx(role: Option<&str>) -> ToolCtx {
-        let cfg = OrcaConfig {
-            anthropic_api_key: None,
-            lmstudio_url: String::new(),
-            ollama_url: String::new(),
-            default_model: Model::parse("test"),
-            app_dir: "/nonexistent".into(),
-            memory_root: "/nonexistent".into(),
-            db_path: "/nonexistent".into(),
-            ports: Ports {
-                http: 0,
-                https: 0,
-                mesh: 0,
-            },
-        };
+        let cfg = OrcaConfig::under(std::path::Path::new("/nonexistent"));
         let c = ToolCtx::new(Arc::new(cfg));
         match role {
             Some(r) => c.with_auth(CallerIdentity {
