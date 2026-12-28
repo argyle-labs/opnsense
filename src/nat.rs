@@ -6,7 +6,20 @@ use plugin_toolkit::serde_json::{Value, json};
 use serde::{Deserialize, Serialize};
 
 use crate::plan::{Action, WritePlan};
-use crate::{Config, OpnsenseError, SearchResult, get_json, post_json, post_write};
+use crate::staged::{Staged, StagedWritePlan, Undo, usable_uuid};
+use crate::{Config, OpnsenseError, SearchResult, get_json, post_write};
+
+const D_NAT: Staged = Staged {
+    key: "rule",
+    add: "firewall/d_nat/add_rule",
+    set: "firewall/d_nat/set_rule",
+    del: "firewall/d_nat/del_rule",
+    get: "firewall/d_nat/get_rule",
+    apply: "firewall/d_nat/apply",
+    applied: "OK",
+    health: "firewall/d_nat/search_rule?current=1&rowCount=-1",
+    newline_lists: &[],
+};
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, clap::ValueEnum,
@@ -136,12 +149,6 @@ impl PortForward {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ApplyResult {
-    pub rollback_protected: bool,
-    pub status: Value,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     pub adopt: bool,
@@ -149,12 +156,7 @@ pub struct WriteOptions {
     pub management_ports: Vec<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct NatWritePlan {
-    #[serde(flatten)]
-    pub plan: WritePlan<PortForward>,
-    pub apply: Option<ApplyResult>,
-}
+pub type NatWritePlan = StagedWritePlan<PortForward>;
 
 fn invalid(msg: String) -> OpnsenseError {
     OpnsenseError::InvalidArgument(msg)
@@ -402,144 +404,7 @@ async fn find_owned(
 }
 
 fn rule_uuid(rule: &PortForward) -> Result<&str, OpnsenseError> {
-    rule.uuid
-        .as_deref()
-        .filter(|u| u.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
-        .ok_or_else(|| {
-            OpnsenseError::Malformed(format!("rule {:?} has no usable uuid", rule.description))
-        })
-}
-
-const APPLIED: &str = "OK";
-
-fn status_is(v: &Value, expected: &str) -> bool {
-    v.get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim() == expected)
-}
-
-async fn post_ok(
-    client: &reqwest::Client,
-    cfg: &Config,
-    path: &str,
-    expected: &str,
-) -> Result<Value, OpnsenseError> {
-    let v = post_json(client, &cfg.api_url(path), &json!({})).await?;
-    if status_is(&v, expected) {
-        Ok(v)
-    } else {
-        Err(OpnsenseError::Rejected {
-            result: v.get("status").map(Value::to_string).unwrap_or_default(),
-            body: v.to_string(),
-        })
-    }
-}
-
-const SNAPSHOT_SKIP: [&str; 5] = ["created", "updated", "audit", "categories", "address"];
-
-fn flatten_rule(v: &Value) -> Value {
-    if let Some(items) = v.as_array() {
-        let parts: Vec<String> = items
-            .iter()
-            .map(|i| match flatten_rule(i) {
-                Value::String(s) => s,
-                other => other.to_string(),
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        return Value::String(parts.join(","));
-    }
-    let Some(obj) = v.as_object() else {
-        return v.clone();
-    };
-    if obj.is_empty() {
-        return Value::String(String::new());
-    }
-    let is_options = !obj.is_empty()
-        && obj
-            .values()
-            .all(|o| o.as_object().is_some_and(|o| o.contains_key("selected")));
-    if is_options {
-        let selected: Vec<&str> = obj
-            .iter()
-            .filter(|(_, o)| crate::truthy(&o["selected"]))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        return Value::String(selected.join(","));
-    }
-    Value::Object(
-        obj.iter()
-            .filter(|(k, _)| !SNAPSHOT_SKIP.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), flatten_rule(v)))
-            .collect(),
-    )
-}
-
-async fn snapshot(
-    client: &reqwest::Client,
-    cfg: &Config,
-    uuid: &str,
-) -> Result<Value, OpnsenseError> {
-    let raw: Value = get_json(
-        client,
-        &cfg.api_url(&format!("firewall/d_nat/get_rule/{uuid}")),
-    )
-    .await?;
-    let rule = raw.get("rule").ok_or_else(|| {
-        OpnsenseError::Malformed(format!("get_rule/{uuid} returned no rule: {raw}"))
-    })?;
-    Ok(json!({ "rule": flatten_rule(rule) }))
-}
-
-enum Undo {
-    Delete(String),
-    Restore(String, Value),
-    Readd(Value),
-}
-
-async fn compensate(client: &reqwest::Client, cfg: &Config, undo: Undo) -> (bool, String) {
-    let (what, write) = match &undo {
-        Undo::Delete(uuid) => (
-            format!("deleted created rule {uuid}"),
-            post_write(
-                client,
-                &cfg.api_url(&format!("firewall/d_nat/del_rule/{uuid}")),
-                &json!({}),
-            )
-            .await,
-        ),
-        Undo::Restore(uuid, body) => (
-            format!("restored rule {uuid} from snapshot"),
-            post_write(
-                client,
-                &cfg.api_url(&format!("firewall/d_nat/set_rule/{uuid}")),
-                body,
-            )
-            .await,
-        ),
-        Undo::Readd(body) => {
-            let mut body = body.clone();
-            if let Some(rule) = body.get_mut("rule").and_then(Value::as_object_mut) {
-                rule.remove("associated-rule-id");
-            }
-            let added = post_write(client, &cfg.api_url("firewall/d_nat/add_rule"), &body).await;
-            let what = match &added {
-                Ok(Some(uuid)) => format!("re-added deleted rule from snapshot as new uuid {uuid}"),
-                _ => "re-added deleted rule from snapshot".to_string(),
-            };
-            (what, added)
-        }
-    };
-    if let Err(e) = write {
-        return (false, format!("compensation FAILED ({what}): {e}"));
-    }
-    match post_ok(client, cfg, "firewall/d_nat/apply", APPLIED).await {
-        Ok(_) => (true, format!("compensated: {what} and re-applied")),
-        Err(e) => (
-            false,
-            format!("compensation written but re-apply FAILED ({what}): {e}"),
-        ),
-    }
+    usable_uuid(rule.uuid.as_deref(), "rule", &rule.description)
 }
 
 async fn remove_unidentified(
@@ -593,37 +458,6 @@ fn require_wan(interfaces: &[&str], allow_unprotected: bool) -> Result<(), Opnse
         ))),
         _ => Ok(()),
     }
-}
-
-async fn apply_and_verify(
-    client: &reqwest::Client,
-    cfg: &Config,
-    uuid: &str,
-    undo: Undo,
-) -> Result<ApplyResult, OpnsenseError> {
-    let status = match post_ok(client, cfg, "firewall/d_nat/apply", APPLIED).await {
-        Ok(s) => s,
-        Err(e) => {
-            let (compensated, note) = compensate(client, cfg, undo).await;
-            return Err(OpnsenseError::NotApplied {
-                uuid: uuid.to_string(),
-                compensated,
-                reason: format!("{e}; {note}"),
-            });
-        }
-    };
-    if let Err(e) = list_port_forwards(client, cfg).await {
-        let (compensated, note) = compensate(client, cfg, undo).await;
-        return Err(OpnsenseError::Unhealthy {
-            uuid: uuid.to_string(),
-            compensated,
-            reason: format!("{e}; {note}"),
-        });
-    }
-    Ok(ApplyResult {
-        rollback_protected: false,
-        status,
-    })
 }
 
 const APPLY_STEPS: [&str; 2] = [
@@ -704,7 +538,7 @@ pub async fn set_port_forward(
     let (uuid, undo) = match &out.plan.current {
         Some(c) => {
             let uuid = rule_uuid(c)?.to_string();
-            let before = snapshot(client, cfg, &uuid).await?;
+            let before = D_NAT.snapshot(client, cfg, &uuid).await?;
             post_write(
                 client,
                 &cfg.api_url(&format!("firewall/d_nat/set_rule/{uuid}")),
@@ -722,7 +556,7 @@ pub async fn set_port_forward(
             (uuid.clone(), Undo::Delete(uuid))
         }
     };
-    let applied = apply_and_verify(client, cfg, &uuid, undo).await?;
+    let applied = D_NAT.apply_and_verify(client, cfg, &uuid, undo).await?;
     out.plan.desired = Some(PortForward {
         uuid: Some(uuid),
         ..desired
@@ -778,14 +612,16 @@ pub async fn delete_port_forward(
     let interfaces: Vec<&str> = current.interface.split(',').collect();
     require_wan(&interfaces, opts.allow_unprotected)?;
     let uuid = rule_uuid(&current)?.to_string();
-    let before = snapshot(client, cfg, &uuid).await?;
+    let before = D_NAT.snapshot(client, cfg, &uuid).await?;
     post_write(
         client,
         &cfg.api_url(&format!("firewall/d_nat/del_rule/{uuid}")),
         &json!({}),
     )
     .await?;
-    let applied = apply_and_verify(client, cfg, &uuid, Undo::Readd(before)).await?;
+    let applied = D_NAT
+        .apply_and_verify(client, cfg, &uuid, Undo::Readd(before))
+        .await?;
     out.plan.executed = true;
     out.apply = Some(applied);
     Ok(out)
@@ -1419,27 +1255,6 @@ mod tests {
     }
 
     #[test]
-    fn flatten_rule_maps_selected_options_arrays_and_empties() {
-        let raw = json!({
-            "category": {
-                "c1": {"value": "web", "selected": 1},
-                "c2": {"value": "db", "selected": 0},
-                "c3": {"value": "lan", "selected": "1"}
-            },
-            "empty_list": [],
-            "list": ["a", "b"],
-            "nothing": {},
-            "plain": "x"
-        });
-        let flat = flatten_rule(&raw);
-        assert_eq!(flat["category"], "c1,c3");
-        assert_eq!(flat["empty_list"], "");
-        assert_eq!(flat["list"], "a,b");
-        assert_eq!(flat["nothing"], "");
-        assert_eq!(flat["plain"], "x");
-    }
-
-    #[test]
     fn add_without_uuid_removes_the_saved_rule_by_description() {
         let mock = |method: &str, url: &str, n: usize| -> (u16, String) {
             match (method, url) {
@@ -1532,14 +1347,6 @@ mod tests {
         assert!(
             matches!(got, Err(OpnsenseError::NotApplied { compensated: false, reason, .. }) if reason.contains("compensation FAILED"))
         );
-    }
-
-    #[test]
-    fn status_text_matches_configd_exactly() {
-        assert!(status_is(&json!({"status": "OK\n\n"}), APPLIED));
-        assert!(!status_is(&json!({"status": "ok"}), APPLIED));
-        assert!(!status_is(&json!({"status": "Error (1)"}), APPLIED));
-        assert!(!status_is(&json!({}), APPLIED));
     }
 
     #[test]

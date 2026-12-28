@@ -20,6 +20,11 @@ generic `service.*` surface — no per-plugin tools. Runtimes: **vm**.
 > in orca today (`service.list` shows it). `workload_spec`/`configure`/`status`
 > are being filled in per plugin.
 
+## Typed `opnsense.*` verbs
+- `interface_list` — interfaces and VLANs (device, identifier, VLAN tag/parent, IPv4, up/down)
+- `alias_list` / `alias_set` — firewall aliases; rename refused while filter rules reference the old name
+- `filter_rule_list` / `filter_rule_set` — MVC filter rules by uuid, applied under a savepoint that auto-reverts on failure
+
 ## Provided generically by orca (NO code here)
 - `deploy` — `service.deploy` → `deploy_target.launch(WorkloadSpec)`
 - `backup` / `restore` — pluggable `BackupMethod` (tar; **PBS** for Proxmox guests)

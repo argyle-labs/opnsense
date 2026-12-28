@@ -17,8 +17,12 @@
 #![allow(clippy::disallowed_types)]
 
 pub mod authz;
+pub mod firewall;
+#[cfg(test)]
+mod mock;
 pub mod nat;
 pub mod plan;
+pub mod staged;
 pub mod tools;
 pub mod vpn;
 
@@ -363,6 +367,8 @@ pub const PRIVILEGES: &[(&str, &str)] = &[
     ("core/service/", "Status: Services"),
     ("firewall/alias/", "Firewall: Aliases"),
     ("firewall/d_nat/", "Firewall: NAT: Destination NAT"),
+    ("interfaces/overview/", "Status: Interfaces"),
+    ("interfaces/vlan_settings/", "Interfaces: VLAN"),
 ];
 
 pub const UNKNOWN_PRIVILEGE: &str = "unknown";
@@ -1213,6 +1219,10 @@ pub const PRIVILEGE_PROBES: &[(&str, &str)] = &[
         "opnsense.nat.forward.set",
         "diagnostics/interface/get_interface_config",
     ),
+    ("opnsense.interface_list", crate::firewall::OVERVIEW),
+    ("opnsense.interface_list", crate::firewall::VLANS),
+    ("opnsense.alias_list", crate::firewall::ALIASES),
+    ("opnsense.filter_rule_list", crate::vpn::RULES),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1786,6 +1796,14 @@ mod tests {
             "wireguard/server/toggle_server/x/0",
             "cron/settings/toggle_job/x/1",
             "cron/service/reconfigure",
+            "firewall/alias/addItem",
+            "firewall/alias/setItem/x",
+            "firewall/alias/reconfigure",
+            "firewall/filter/savepoint",
+            "firewall/filter/set_rule/x",
+            "firewall/filter/apply/1",
+            "firewall/filter/cancelRollback/1",
+            "firewall/filter/revert/1",
         ] {
             assert!(required_privilege(&cfg.api_url(path)).is_some(), "{path}");
         }
@@ -1884,6 +1902,8 @@ mod tests {
                 "Firewall: Rules [new]",
                 "System: Settings: Cron",
                 UNKNOWN_PRIVILEGE,
+                "Status: Interfaces",
+                "Interfaces: VLAN",
             ]
         );
         let nat = report
