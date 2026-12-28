@@ -18,7 +18,6 @@ use opnsense::tools as _;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("opnsense")
-        .version(env!("CARGO_PKG_VERSION"))
         .service(OpnsenseBackend::new("opnsense"))
         .tools(["opnsense."])
         .serve()
