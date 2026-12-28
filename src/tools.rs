@@ -26,6 +26,11 @@
 //!   - `opnsense.nat.forward.list`              list destination NAT port forwards
 //!   - `opnsense.nat.forward.set`               upsert a port forward by description; undoes the write on a failed apply/health check
 //!   - `opnsense.nat.forward.delete`            delete a port forward by description; undoes the write on a failed apply/health check
+//!   - `opnsense.interface_list`                every interface and VLAN: device, identifier, VLAN tag/parent, IPv4, up/down
+//!   - `opnsense.alias_list`                    list firewall aliases
+//!   - `opnsense.alias_set`                     upsert/rename a firewall alias by name; undoes the write on a failed reconfigure/health check
+//!   - `opnsense.filter_rule_list`              list MVC filter rules
+//!   - `opnsense.filter_rule_set`               edit a filter rule by uuid under an OPNsense savepoint that auto-reverts on failure
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and is
 //! execute-gated: it applies unless the caller passes `dryRun`. A `set` or
@@ -36,6 +41,10 @@ use plugin_toolkit::prelude::*;
 use plugin_toolkit::reqwest;
 
 use crate::authz::require_admin;
+use crate::firewall::{
+    Alias, AliasSpec, AliasType, AliasWritePlan, FilterRuleChange, FilterRuleWritePlan,
+    FirewallRule, InterfaceReport,
+};
 use crate::nat::{FilterRule, NatProtocol, NatWritePlan, PortForward, WriteOptions};
 use crate::plan::{Action, ReconfigurePlan, WritePlan};
 use crate::vpn::{VpnHealReport, VpnHealth};
@@ -879,6 +888,151 @@ async fn opnsense_nat_forward_delete(
     Ok(crate::nat::delete_port_forward(&client, &cfg, &args.description, opts).await?)
 }
 
+#[orca_tool(
+    id = "01a267d5-2d48-7e3a-8d1f-63fd22fe0621",
+    domain = "opnsense",
+    verb = "interface_list",
+    role = "any",
+    description = "List every interface, VLANs included: device, identifier (lan/wan/optN), description, VLAN tag and parent, IPv4 CIDRs, and up/down. Unassigned VLANs are listed without an identifier. A denied or missing read becomes a finding naming the privilege."
+)]
+async fn opnsense_interface_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<InterfaceReport> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::firewall::read_interfaces(&client, &cfg).await?)
+}
+
+#[orca_tool(
+    id = "01a267d5-2d48-7a60-8f42-571e445ef3e9",
+    domain = "opnsense",
+    verb = "alias_list",
+    role = "any",
+    description = "List the firewall aliases: name, type, content entries, description, enabled."
+)]
+async fn opnsense_alias_list(args: EndpointArgs, _ctx: &ToolCtx) -> Result<Vec<Alias>> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::firewall::list_aliases(&client, &cfg).await?)
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct AliasSetArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Alias name; the upsert key.
+    #[arg(long)]
+    pub alias: String,
+    /// New name for an existing alias.
+    #[arg(long)]
+    #[serde(default)]
+    pub rename_to: Option<String>,
+    #[arg(long, value_enum)]
+    pub kind: AliasType,
+    /// Hosts, networks, ports or other entries, per the alias type (repeatable).
+    #[arg(long)]
+    #[serde(default)]
+    pub content: Vec<String>,
+    #[arg(long, default_value = "")]
+    #[serde(default)]
+    pub description: String,
+    /// Store the alias disabled.
+    #[arg(long)]
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[orca_tool(
+    id = "01a267d5-2d48-7ac9-9f30-d5bb2afc4071",
+    description = "[MUTATES STATE] Upsert a firewall alias by name (type, content, description, enabled), optionally renaming it with `rename_to`, then reconfigure aliases. A rename is refused, naming the rules, while any filter rule references the old name in its source/destination net or port. An existing alias is snapshotted (`getItem`) before it is changed; if reconfigure or the post-reconfigure health check fails, orca undoes the write (delete the created alias, or restore the snapshot) and reconfigures again, reporting `compensated`. Aliases have no OPNsense rollback, so `rollback_protected` is false. An unchanged alias is left alone. `dryRun` previews.",
+    domain = "opnsense",
+    verb = "alias_set",
+    role = "admin",
+    data_mutation = true,
+    execute_gated = true
+)]
+async fn opnsense_alias_set(args: AliasSetArgs, ctx: &ToolCtx) -> Result<AliasWritePlan> {
+    require_admin(ctx)?;
+    let spec = AliasSpec {
+        name: args.alias,
+        rename_to: args.rename_to,
+        kind: args.kind,
+        content: args.content,
+        description: args.description,
+        enabled: !args.disabled,
+    };
+    crate::firewall::validate_alias(&spec)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::firewall::set_alias(&client, &cfg, spec).await?)
+}
+
+#[orca_tool(
+    id = "01a267d5-2d48-7445-a42b-7d7d481a895a",
+    domain = "opnsense",
+    verb = "filter_rule_list",
+    role = "any",
+    description = "List the MVC firewall filter rules (firewall/filter): uuid, enabled, sequence, action, interface, direction, protocol, source/destination net and port, gateway, description."
+)]
+async fn opnsense_filter_rule_list(
+    args: EndpointArgs,
+    _ctx: &ToolCtx,
+) -> Result<Vec<FirewallRule>> {
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::firewall::list_filter_rules(&client, &cfg).await?)
+}
+
+#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+pub struct FilterRuleSetArgs {
+    /// Registered opnsense endpoint name.
+    #[arg(long)]
+    pub name: String,
+    /// Uuid of the filter rule to edit.
+    #[arg(long)]
+    pub rule: String,
+    #[arg(long)]
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Source: `any`, an interface net, an alias, IPv4 or IPv4/CIDR; comma-separated.
+    #[arg(long)]
+    #[serde(default)]
+    pub source_net: Option<String>,
+    /// Gateway name for policy routing; empty string for default routing.
+    #[arg(long)]
+    #[serde(default)]
+    pub gateway: Option<String>,
+    #[arg(long)]
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+#[orca_tool(
+    id = "01a267d5-2d48-7ab0-9d50-48fd88dc1dc5",
+    description = "[MUTATES STATE] Edit an MVC filter rule by uuid: description, source_net, gateway, enabled (omitted fields keep their value). orca snapshots the rule, takes a filter savepoint, writes, and applies against that savepoint so OPNsense reverts on its own after 60s unless confirmed. After the API health check passes orca confirms (`cancelRollback`); if apply or the check fails it reverts to the savepoint at once, falling back to restoring the snapshot, and reports `compensated`. `rollback_protected` is true. An unchanged rule is left alone. `dryRun` previews.",
+    domain = "opnsense",
+    verb = "filter_rule_set",
+    role = "admin",
+    data_mutation = true,
+    execute_gated = true
+)]
+async fn opnsense_filter_rule_set(
+    args: FilterRuleSetArgs,
+    ctx: &ToolCtx,
+) -> Result<FilterRuleWritePlan> {
+    require_admin(ctx)?;
+    let change = FilterRuleChange {
+        uuid: args.rule,
+        description: args.description,
+        source_net: args.source_net,
+        gateway: args.gateway,
+        enabled: args.enabled,
+    };
+    crate::firewall::validate_filter_change(&change)?;
+    let cfg = resolve_config(&args.name).await?;
+    let client = cfg.build_client()?;
+    Ok(crate::firewall::set_filter_rule(&client, &cfg, change).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,6 +1156,35 @@ mod tests {
                             tunnel: None,
                             stale_after_secs: 180,
                             settle_secs: 0,
+                        },
+                        &c,
+                    )
+                    .await,
+                );
+                refused(
+                    opnsense_alias_set(
+                        AliasSetArgs {
+                            name: n(),
+                            alias: "cams".into(),
+                            rename_to: None,
+                            kind: AliasType::Host,
+                            content: vec!["10.0.0.5".into()],
+                            description: String::new(),
+                            disabled: false,
+                        },
+                        &c,
+                    )
+                    .await,
+                );
+                refused(
+                    opnsense_filter_rule_set(
+                        FilterRuleSetArgs {
+                            name: n(),
+                            rule: "bbbb-2222".into(),
+                            description: None,
+                            source_net: None,
+                            gateway: None,
+                            enabled: Some(false),
                         },
                         &c,
                     )

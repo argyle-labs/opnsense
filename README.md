@@ -89,6 +89,9 @@ OPNsense checks every API call against the privileges of the user that owns the 
 | `opnsense.vpn.health` | `GET wireguard/service/show`, `wireguard/server/search_server`, `routing/settings/search_gateway`, `routes/gateway/status`, `firewall/filter/search_rule`, `firewall/alias/searchItem` | VPN: WireGuard: Status + VPN: WireGuard: Configuration + System: Gateways + Firewall: Rules [new] + Firewall: Aliases |
 | `opnsense.vpn.heal` | the `vpn.health` reads, `POST wireguard/service/reconfigure`, `wireguard/server/toggle_server/<uuid>/<0\|1>`, `GET cron/settings/search_jobs`, `POST cron/settings/toggle_job/<uuid>/1`, `cron/service/reconfigure` | the `vpn.health` privileges + System: Settings: Cron |
 | `opnsense.pia.forwarded_port` | `GET firewall/alias/searchItem`, `getAliasUUID`, `getItem` | Firewall: Aliases |
+| `opnsense.interface_list` | `GET interfaces/overview/interfacesInfo`, `interfaces/vlan_settings/searchItem` | Status: Interfaces + Interfaces: VLAN |
+| `opnsense.alias_list` / `.alias_set` | `firewall/alias/searchItem`, `getItem`, `addItem`, `setItem`, `reconfigure` (+ `firewall/filter/search_rule` on renames) | Firewall: Aliases (+ Firewall: Rules [new] on renames) |
+| `opnsense.filter_rule_list` / `.filter_rule_set` | `firewall/filter/search_rule`, `get_rule`, `set_rule`, `savepoint`, `apply/<revision>`, `cancelRollback/<revision>`, `revert/<revision>` | Firewall: Rules [new] |
 | `opnsense.nat.forward.*` | `firewall/d_nat/*` (+ `diagnostics/interface/get_interface_config` on writes) | Firewall: NAT: Destination NAT (+ unknown for `get_interface_config`: no core ACL entry; `opnsense.privileges` probes it) |
 
 Privilege names come from the opnsense/core master ACL files: [Unbound](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Unbound/ACL/ACL.xml), [Kea](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Kea/ACL/ACL.xml), [Wireguard](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml), [Diagnostics](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Diagnostics/ACL/ACL.xml), [Core](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml), [Firewall](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Firewall/ACL/ACL.xml), [Cron](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Cron/ACL/ACL.xml).
@@ -114,6 +117,14 @@ Safety:
 - If `add_rule` saves but returns no uuid, orca finds the staged rule by its `orca:` description and deletes it before applying (reported as `compensated: true`); if it can't, the error names the description and says `compensated: false`.
 - Only an exact `wan` counts as WAN. If the current or desired interface is anything else (`opt*` and multi-interface rules included), `allow_unprotected` is required.
 - On non-WAN interfaces, forwards touching 22/80/443 (plus the endpoint's `management_ports`, comma-separated) are refused unless the destination is a literal host address that is not a firewall interface address.
+
+### Interfaces, aliases and filter rules
+
+- `opnsense.interface_list` returns every interface with its device (`vtnet1`, `vlan0.20`), identifier (`lan`, `wan`, `optN`), description, VLAN tag and parent device, IPv4 CIDRs, and up/down. VLANs that are not assigned to an interface are listed with no identifier. A 403 or 404 on either read becomes a finding naming the endpoint and privilege.
+- `opnsense.alias_list` lists firewall aliases (name, type, content entries, description, enabled). `opnsense.alias_set` upserts an alias by name: type, content (repeat `--content`), description, `--disabled`, and `--rename-to` to rename an existing alias. Filter rules reference aliases by name, so a rename is refused while any MVC filter rule names the old alias in its source/destination net or port; the error lists those rules (uuid and description). An existing alias is snapshotted before the write; if `firewall/alias/reconfigure` or the health check fails, orca deletes the created alias or restores the snapshot and reconfigures again. Aliases have no OPNsense rollback, so `rollback_protected` is `false`.
+- `opnsense.filter_rule_list` lists MVC filter rules (`firewall/filter`). `opnsense.filter_rule_set` edits one by uuid: `description`, `source_net`, `gateway` (empty for default routing), `enabled`; omitted fields keep their value. orca snapshots the rule, takes a `firewall/filter/savepoint`, writes, and applies against that revision, so OPNsense reverts by itself after 60 seconds unless the change is confirmed. When the API health check passes orca confirms with `cancelRollback`; when apply or the check fails it calls `revert/<revision>` at once, falling back to restoring the snapshot. `rollback_protected` is `true`.
+
+Both writes are admin-only and support `dryRun`.
 
 ## Layout
 

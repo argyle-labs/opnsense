@@ -24,7 +24,7 @@ const SHOW: &str = "wireguard/service/show";
 const SERVERS: &str = "wireguard/server/search_server?current=1&rowCount=-1";
 const GATEWAYS: &str = "routing/settings/search_gateway?current=1&rowCount=-1";
 const GATEWAY_STATUS: &str = "routes/gateway/status";
-const RULES: &str = "firewall/filter/search_rule?current=1&rowCount=-1";
+pub(crate) const RULES: &str = "firewall/filter/search_rule?current=1&rowCount=-1";
 const ALIASES: &str = "firewall/alias/searchItem";
 const CRON_JOBS: &str = "cron/settings/search_jobs?current=1&rowCount=-1";
 
@@ -153,7 +153,7 @@ fn endpoint_finding(path: &str, e: &OpnsenseError) -> Option<VpnFinding> {
 }
 
 /// GET `path`, turning a 403/404 into a finding instead of an error.
-async fn optional<T: DeserializeOwned>(
+pub(crate) async fn optional<T: DeserializeOwned>(
     client: &reqwest::Client,
     cfg: &Config,
     path: &str,
@@ -171,7 +171,7 @@ async fn optional<T: DeserializeOwned>(
     }
 }
 
-async fn rows(
+pub(crate) async fn rows(
     client: &reqwest::Client,
     cfg: &Config,
     path: &str,
@@ -1081,61 +1081,7 @@ pub async fn heal_vpn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plugin_toolkit::abi::{HttpRequest, HttpResponse};
-    use std::sync::{Arc, Mutex};
-
-    type Calls = Arc<Mutex<Vec<(String, String)>>>;
-    /// `(method, url suffix, responses)`: the n-th matching call gets the n-th
-    /// response, the last one repeating.
-    type Route = (&'static str, &'static str, Vec<(u16, String)>);
-
-    fn with_mock<T>(
-        routes: Vec<Route>,
-        f: impl AsyncFnOnce(&reqwest::Client, &Config) -> Result<T, OpnsenseError>,
-    ) -> (Result<T, OpnsenseError>, Vec<(String, String)>) {
-        let calls: Calls = Arc::default();
-        let log = calls.clone();
-        let hits: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(vec![0; routes.len()]));
-        let sink = Box::new(move |cap: &str, op: &str| {
-            assert_eq!(cap, "http.request");
-            let req: HttpRequest = plugin_toolkit::serde_json::from_str(op).unwrap();
-            log.lock()
-                .unwrap()
-                .push((req.method.clone(), req.url.clone()));
-            let i = routes
-                .iter()
-                .position(|(m, suffix, _)| *m == req.method && req.url.ends_with(suffix))
-                .unwrap_or_else(|| panic!("unexpected request {} {}", req.method, req.url));
-            let mut hits = hits.lock().unwrap();
-            let replies = &routes[i].2;
-            let (status, body) = &replies[hits[i].min(replies.len() - 1)];
-            hits[i] += 1;
-            if *status == 0 {
-                return Err("timed out".to_string());
-            }
-            Ok::<String, String>(
-                plugin_toolkit::serde_json::to_string(&HttpResponse {
-                    status: *status,
-                    headers: vec![],
-                    body: body.as_bytes().to_vec(),
-                })
-                .unwrap(),
-            )
-        });
-        let cfg = Config::new("https://10.0.0.1", "k", "s").insecure(true);
-        let result = plugin_toolkit::capsink::with_cap_sink(sink, || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let client = cfg.build_client()?;
-                f(&client, &cfg).await
-            })
-        });
-        let calls = calls.lock().unwrap().clone();
-        (result, calls)
-    }
+    use crate::mock::{Route, with_mock};
 
     const NOW: u64 = 1_000_000;
     const STALE_AT: u64 = NOW - 35 * 3600;
