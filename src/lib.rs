@@ -314,21 +314,11 @@ impl Config {
         self
     }
 
-    /// `Basic <base64(key:secret)>` — OPNsense's API auth scheme.
-    fn auth_header_value(&self) -> String {
-        let raw = format!(
-            "{}:{}",
-            self.api_key.expose_secret(),
-            self.api_secret.expose_secret()
-        );
-        format!("Basic {}", base64_encode(raw.as_bytes()))
-    }
-
     /// Build the cap-backed HTTP client with the Basic auth header pre-attached
     /// and TLS verification toggled per `insecure`.
     pub fn build_client(&self) -> Result<reqwest::Client, OpnsenseError> {
         plugin_toolkit::api_client::ApiClientBuilder::new()
-            .header("authorization", self.auth_header_value())
+            .basic_auth(&self.api_key, &self.api_secret)
             .and_then(|b| b.insecure(self.insecure).build())
             .map_err(|e| OpnsenseError::Transport(format!("client build: {e}")))
     }
@@ -1352,32 +1342,6 @@ pub async fn check_privileges(
     })
 }
 
-/// Standard-alphabet base64 for the Basic auth header. Hand-rolled to keep the
-/// dependency set minimal (Basic auth is the only base64 use in the plugin).
-fn base64_encode(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
-        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,24 +1350,6 @@ mod tests {
     fn declares_provider() {
         let b = OpnsenseBackend::new("opnsense");
         assert_eq!(b.provider(), "opnsense");
-    }
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn auth_header_is_basic_scheme() {
-        let cfg = Config::new("https://host", "key", "secret");
-        // base64("key:secret")
-        assert_eq!(cfg.auth_header_value(), "Basic a2V5OnNlY3JldA==");
     }
 
     #[test]

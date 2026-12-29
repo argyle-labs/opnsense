@@ -33,7 +33,7 @@
 //!   - `opnsense.filter_rule_set`               edit a filter rule by uuid under an OPNsense savepoint that auto-reverts on failure
 //!
 //! Every mutating verb needs the admin role (also for its dry run) and is
-//! execute-gated: it applies unless the caller passes `dryRun`. A `set` or
+//! core-planned: it applies unless the caller passes `dryRun`. A `set` or
 //! `delete` that changes something is followed by a `reconfigure` of the
 //! owning module so the change takes effect. Imports flow through `plugin_toolkit::prelude::*`.
 
@@ -144,7 +144,7 @@ pub struct ReconfigureArgs {
     verb = "reconfigure",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_reconfigure(args: ReconfigureArgs, ctx: &ToolCtx) -> Result<ReconfigurePlan> {
     require_admin(ctx)?;
@@ -204,7 +204,7 @@ pub struct HostOverrideArgs {
     verb = "unbound.hostoverride.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_hostoverride_set(
     args: HostOverrideArgs,
@@ -262,7 +262,7 @@ pub struct HostOverrideKeyArgs {
     verb = "unbound.hostoverride.delete",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_hostoverride_delete(
     args: HostOverrideKeyArgs,
@@ -336,7 +336,7 @@ pub struct DotArgs {
     verb = "unbound.dot.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_dot_set(args: DotArgs, ctx: &ToolCtx) -> Result<WritePlan<DotUpstream>> {
     require_admin(ctx)?;
@@ -391,7 +391,7 @@ pub struct DotKeyArgs {
     verb = "unbound.dot.delete",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_dot_delete(args: DotKeyArgs, ctx: &ToolCtx) -> Result<WritePlan<DotUpstream>> {
     require_admin(ctx)?;
@@ -461,7 +461,7 @@ pub struct ReservationArgs {
     verb = "dhcp.reservation.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_reservation_set(
     args: ReservationArgs,
@@ -515,7 +515,7 @@ pub struct ReservationKeyArgs {
     verb = "dhcp.reservation.delete",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_reservation_delete(
     args: ReservationKeyArgs,
@@ -625,7 +625,7 @@ async fn opnsense_netflow_health(args: EndpointArgs, _ctx: &ToolCtx) -> Result<N
     verb = "netflow.repair",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_netflow_repair(args: EndpointArgs, ctx: &ToolCtx) -> Result<NetflowRepair> {
     require_admin(ctx)?;
@@ -695,7 +695,7 @@ fn default_settle_secs() -> u64 {
     verb = "vpn.heal",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_vpn_heal(args: VpnHealArgs, ctx: &ToolCtx) -> Result<VpnHealReport> {
     require_admin(ctx)?;
@@ -813,7 +813,7 @@ fn default_filter_rule() -> FilterRule {
     verb = "nat.forward.set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_nat_forward_set(args: NatForwardArgs, ctx: &ToolCtx) -> Result<NatWritePlan> {
     require_admin(ctx)?;
@@ -870,7 +870,7 @@ pub struct NatForwardKeyArgs {
     verb = "nat.forward.delete",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_nat_forward_delete(
     args: NatForwardKeyArgs,
@@ -948,7 +948,7 @@ pub struct AliasSetArgs {
     verb = "alias_set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_alias_set(args: AliasSetArgs, ctx: &ToolCtx) -> Result<AliasWritePlan> {
     require_admin(ctx)?;
@@ -1013,7 +1013,7 @@ pub struct FilterRuleSetArgs {
     verb = "filter_rule_set",
     role = "admin",
     data_mutation = true,
-    execute_gated = true
+    core_planned = true
 )]
 async fn opnsense_filter_rule_set(
     args: FilterRuleSetArgs,
