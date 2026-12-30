@@ -3,7 +3,7 @@ name = "opnsense"
 version = "0.0.0"
 license = "LicenseRef-PolyForm-Strict-1.0.0"
 edition = "2024"
-description = "OPNsense firewall/router plugin for orca — service backend + Unbound DNS / DHCP CRUD over the REST API"
+description = "OPNsense firewall/router plugin for orca — service and tunnel seams over the REST API"
 
 [package.metadata.orca]
 category = "networking"
@@ -22,19 +22,6 @@ name = "opnsense"
 path = "src/main.rs"
 
 [dependencies]
-# The SOLE orca dependency. Both facets resolve through `plugin_toolkit::*`:
-# the `ServiceBackend` trait (`plugin_toolkit::service`, an always-compiled
-# domain crate) AND the `#[orca_tool]` / `#[endpoint_resource]` machinery plus
-# every orca primitive the tool surface touches (endpoint_db, route, secrets,
-# api_client, reqwest).
-#
-# Thin profile: `delegated-http` retargets the HTTP client onto orca's
-# `http.request` capability, so this plugin links NO reqwest/rustls/hyper.
-# `default-features = false` drops the real `http`/`openapi` stacks and the
-# host-side `in-process` proxies; `tools` (orca_tool anchors) + `db` (thin
-# endpoint_resource CRUD over db_op) + `delegated-http` are all it needs. The
-# `service` domain is a non-optional toolkit dep and `.service()` on the builder
-# is ungated, so the service facet compiles under this same feature set.
 plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
 
 # Light, genuinely-external deps the plugin's own source names at the crate root.

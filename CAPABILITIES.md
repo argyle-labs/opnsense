@@ -10,7 +10,7 @@ generic `service.*` surface — no per-plugin tools. Runtimes: **vm**.
   - [ ] **PIA WireGuard + VPN failover** — region change, forwarded-port wiring,
     handshake-based watchdog failover, kill-switch. Full design + field gotchas:
     [`docs/pia-vpn-failover.md`](docs/pia-vpn-failover.md)
-- [ ] `status` — health + rich diagnostics returned in the typed `ServiceStatus.info`
+- [x] `status` — Unbound run state; still to add: rich diagnostics returned in the typed `ServiceStatus.info`
   - [ ] **diagnose + repair registry** — per-check detection + remediation (VPN
     tunnel/region/PF/kill-switch/leak, gateway hygiene, Insight/NetFlow, host
     RAM-disk), each repair backup-first + health-gated + auto-rollback. Full
@@ -20,10 +20,13 @@ generic `service.*` surface — no per-plugin tools. Runtimes: **vm**.
 > in orca today (`service.list` shows it). `workload_spec`/`configure`/`status`
 > are being filled in per plugin.
 
-## Typed `opnsense.*` verbs
-- `interface_list` — interfaces and VLANs (device, identifier, VLAN tag/parent, IPv4, up/down)
-- `alias_list` / `alias_set` — firewall aliases; rename refused while filter rules reference the old name
-- `filter_rule_list` / `filter_rule_set` — MVC filter rules by uuid, applied under a savepoint that auto-reverts on failure
+## Seams implemented
+- `service` — `status` (Unbound run state)
+- `tunnel` — `list` (WireGuard devices and peer handshakes), `port_alias_set` (existing port aliases only); `apply` refused
+
+No `opnsense.*` operations are registered. DNS, DHCP, NAT, firewall, VPN health
+and privilege capabilities stay private Rust functions until their core seams
+land (see the README).
 
 ## Provided generically by orca (NO code here)
 - `deploy` — `service.deploy` → `deploy_target.launch(WorkloadSpec)`
