@@ -1,29 +1,25 @@
-//! OPNsense plugin — firewall/router appliance driven over its REST API.
+//! OPNsense plugin: a firewall/router appliance driven over its REST API.
 //!
-//! A DUAL-facet plugin: one `Plugin` builder chain registers BOTH the
-//! [`OpnsenseBackend`] (generic `service.*` lifecycle) AND the `opnsense.`
-//! `#[orca_tool]` surface. The tool surface covers endpoint registry CRUD,
-//! Unbound host-override and DoT-upstream CRUD, Kea DHCP reservation CRUD, plus
-//! reconfigure and status. The builder emits all the wire dispatch, so the
-//! plugin hand-writes no op strings and owns no runtime; it reaches orca only
-//! through the socket.
+//! Registers no operations of its own. It implements the `service` seam
+//! (Unbound run state as status) and the `tunnel` seam (WireGuard tunnels and
+//! port aliases); the endpoint registry comes from `#[endpoint_resource]`.
+//! Every other capability is a plain Rust function awaiting its core seam.
 //!
-//! The wire surface is the toolkit's cap-backed HTTP client (`delegated-http`),
-//! so every request rides orca's `http.request` capability and this plugin links
-//! no reqwest/rustls. OPNsense's MVC API is controller-based, shaped as
-//! `/api/<module>/<controller>/<command>`, with HTTP Basic auth over the API
+//! Requests ride orca's `http.request` capability (`delegated-http`), so this
+//! plugin links no reqwest/rustls. OPNsense's MVC API is shaped as
+//! `/api/<module>/<controller>/<command>` with HTTP Basic auth over the API
 //! key/secret pair. Every settings write is staged and only takes effect after
 //! the module's `service/reconfigure`.
 #![allow(clippy::disallowed_types)]
 
-pub mod authz;
+pub mod endpoint;
 pub mod firewall;
 #[cfg(test)]
 mod mock;
 pub mod nat;
 pub mod plan;
 pub mod staged;
-pub mod tools;
+pub mod tunnel;
 pub mod vpn;
 
 use plugin_toolkit::clap;
@@ -37,16 +33,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// opnsense service backend — OPNsense firewall/router appliance.
-///
-/// Implements `ServiceBackend` so the generic `service.*` tools
-/// (deploy/backup/restore/configure/status/connect/sync) drive opnsense. This
-/// facet is registered ALONGSIDE the `#[orca_tool]` REST surface in [`tools`] —
-/// one binary, both facets, via the `Plugin` builder. Modeled on the nfs
-/// StorageBackend. See orca/docs/PLUGIN-PROGRAM.md.
-///
-/// Holds only the provider name; per-instance routes/creds come from the
-/// `Routes` the generic `service.*` tools hand each op.
 #[derive(Debug, Clone)]
 pub struct OpnsenseBackend {
     provider: &'static str,
@@ -106,11 +92,30 @@ impl ServiceBackend for OpnsenseBackend {
 
     fn status<'a>(
         &'a self,
-        _instance: &'a str,
+        instance: &'a str,
         _routes: &'a Routes,
     ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
-        // TODO: real health/diagnostics.
-        Box::pin(async move { Err(ServiceError::unimplemented("opnsense.status")) })
+        Box::pin(async move {
+            let cfg = endpoint::resolve_config(instance)
+                .await
+                .map_err(|e| ServiceError::Other(format!("{e:#}")))?;
+            let client = cfg
+                .build_client()
+                .map_err(|e| ServiceError::Transport(e.to_string()))?;
+            let state = status(&client, &cfg)
+                .await
+                .map_err(|e| ServiceError::Transport(e.to_string()))?;
+            Ok(resolver_status(&state))
+        })
+    }
+}
+
+pub fn resolver_status(state: &ServiceState) -> ServiceStatus {
+    let run_state = state.status.as_deref().unwrap_or("unknown");
+    ServiceStatus {
+        healthy: run_state == "running",
+        detail: format!("unbound {run_state}"),
+        ..Default::default()
     }
 }
 

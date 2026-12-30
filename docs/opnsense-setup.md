@@ -1209,7 +1209,7 @@ orca's opnsense plugin calls the API with a key owned by a dedicated user. Creat
 | Diagnostics: Netflow configuration | netflow health and repair |
 | Status: Services | netflow repair |
 
-The plugin's `PRIVILEGES` table (`src/lib.rs`) is the source of this list; the [README](../README.md#api-privileges) maps each tool to its endpoints. `orca opnsense.privileges --name <endpoint>` checks the key: every privilege that comes back 403 becomes a pending orca action item with the UI path that grants it, and marking it done re-runs the check.
+The plugin's `PRIVILEGES` table (`src/lib.rs`) is the source of this list; the [README](../README.md#api-privileges) maps each seam to its endpoints.
 
 ---
 
