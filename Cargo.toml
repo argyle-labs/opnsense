@@ -16,7 +16,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 # Plugin entrypoint: a subprocess `[[bin]]` that talks to the orca daemon over
-# its Unix socket via the `Plugin` builder from plugin-toolkit. No FFI/cdylib.
+# its Unix socket via the `PluginServer` builder from plugin-toolkit. No FFI/cdylib.
 [[bin]]
 name = "opnsense"
 path = "src/main.rs"
