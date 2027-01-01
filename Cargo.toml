@@ -22,7 +22,7 @@ name = "opnsense"
 path = "src/main.rs"
 
 [dependencies]
-plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "feat/core-complete", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "delegated-http"] }
 
 # Light, genuinely-external deps the plugin's own source names at the crate root.
 # Everything else routes through the toolkit + its prelude.

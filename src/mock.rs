@@ -3,11 +3,19 @@ use plugin_toolkit::reqwest;
 use std::sync::{Arc, Mutex};
 
 use crate::{Config, OpnsenseError};
+use plugin_toolkit::secrets::Secret;
 
 type Calls = Arc<Mutex<Vec<(String, String)>>>;
-/// `(method, url suffix, responses)`: the n-th matching call gets the n-th
-/// response, the last one repeating.
 pub type Route = (&'static str, &'static str, Vec<(u16, String)>);
+
+pub fn config() -> Config {
+    Config {
+        base_url: "https://10.0.0.1".into(),
+        api_key: Secret::new("k".into()),
+        api_secret: Secret::new("s".into()),
+        insecure: true,
+    }
+}
 
 pub fn with_mock<T>(
     routes: Vec<Route>,
@@ -42,7 +50,7 @@ pub fn with_mock<T>(
             .unwrap(),
         )
     });
-    let cfg = Config::new("https://10.0.0.1", "k", "s").insecure(true);
+    let cfg = config();
     let result = plugin_toolkit::capsink::with_cap_sink(sink, || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

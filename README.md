@@ -70,10 +70,10 @@ The plugin registers no operations of its own. orca reaches it only through core
 
 | Seam | What opnsense provides |
 |---|---|
-| `service` | `service.status`: the Unbound resolver run state of a registered endpoint. |
-| `tunnel` | `tunnel.list`: every WireGuard device on each enabled endpoint, with its peers and last handshakes. `tunnel.port_alias_set`: sets an existing firewall **port** alias to an exact port list (the PIA forwarded-port alias). It never creates an alias, refuses a non-port alias or one present on several endpoints, and undoes the write if the alias reconfigure or the API health check fails. `tunnel.apply` is refused. |
+| `service` | `service.status`: the Unbound resolver run state of an instance. |
+| `tunnel` | `tunnel.list`: every WireGuard device on each enabled instance, with its peers and last handshakes. `tunnel.port_alias_set`: sets an existing firewall **port** alias to an exact port list (the PIA forwarded-port alias). It never creates an alias, refuses a non-port alias or one present on several instances, and undoes the write if the alias reconfigure or the API health check fails. `tunnel.apply` is refused. |
 
-Endpoints are registered through the generated endpoint registry (`#[endpoint_resource]`): name, routes, API key and secret, `insecure`, `enabled`, `management_ports`.
+Instances come from the core `instances` resource. Config: `base_url`, `insecure`. Secrets, as references: `api_key`, `api_secret`.
 
 ### Capabilities awaiting a core seam
 

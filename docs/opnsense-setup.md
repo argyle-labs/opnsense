@@ -1193,23 +1193,13 @@ orca's opnsense plugin calls the API with a key owned by a dedicated user. Creat
 
 1. **System > Access > Users** → **+**: username `orca`, scrambled password, no shell.
 2. Edit `orca` → **Assigned Privileges** → tick each privilege below → **Save**.
-3. Edit `orca` → **API keys** → **+**. Register the key and secret as the opnsense endpoint in orca.
+3. Edit `orca` → **API keys** → **+**. Register the key and secret as secret references on the opnsense instance in orca.
 
 | Privilege | Used by |
 |---|---|
-| Services: Unbound | host overrides, DNS-over-TLS upstreams, status |
-| Services: DHCP: Kea(v4) | DHCP reservations |
-| VPN: WireGuard: Status | handshakes, VPN health |
-| VPN: WireGuard: Configuration | VPN health and heal |
-| System: Gateways | VPN health |
-| Firewall: Rules [new] | VPN health |
-| Firewall: Aliases | VPN health, forwarded port |
-| Firewall: NAT: Destination NAT | port forwards |
-| System: Settings: Cron | VPN heal |
-| Diagnostics: Netflow configuration | netflow health and repair |
-| Status: Services | netflow repair |
-
-The plugin's `PRIVILEGES` table (`src/lib.rs`) is the source of this list; the [README](../README.md#api-privileges) maps each seam to its endpoints.
+| Services: Unbound | `service.status` |
+| VPN: WireGuard: Status | `tunnel.list` |
+| Firewall: Aliases | `tunnel.port_alias_set` |
 
 ---
 
